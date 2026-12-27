@@ -62,9 +62,9 @@ Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance vie
 
 | Capability | WinPerfWidget | Windows Task Manager | Electron / WebView2 Widgets |
 | --- | :---: | :---: | :---: |
-| **Idle Daemon RAM (Private Working Set)** | **~2.2 MB** *(Task Manager)* | ~60–120 MB *(window open)* | 150–400+ MB |
-| **Idle Daemon Commit (Private Bytes)** | **~2.8 MB** *(zero `nvml`/`pdh`/`d2d1`)* | ~60–120 MB | 150–400+ MB |
-| **Idle Daemon CPU** | **~0.04%** system-wide | ~0.5–2% *(polling open)* | ~1–4% |
+| **Idle Daemon RAM (Private Working Set)** | **~2.0 MB** *(Task Manager)* | ~60–120 MB *(window open)* | 150–400+ MB |
+| **Idle Daemon Commit (Private Bytes)** | **~2.6 MB** *(zero `nvml`/`pdh`/`d2d1`)* | ~60–120 MB | 150–400+ MB |
+| **Idle Daemon CPU** | **~0.01%** system-wide | ~0.5–2% *(polling open)* | ~1–4% |
 | **Taskbar Pill + Quick Flyout** | Yes *(SDF + SSE2 DIB)* | No | Varies |
 | **Frees 100% of UI Memory on Close** | Yes *(ephemeral UI processes)* | N/A | No |
 | **Persistent 7-Day History** | Yes *(3-tier JSONL + CSV/JSON)* | No *(60s only)* | Rarely |
@@ -151,7 +151,7 @@ This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset
 
 ## Architecture
 
-WinPerfWidget compiles into **two lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.23 MB resident daemon** (`winperfwidget.exe`, **~2.2 MB** Task Manager RAM, **12 inbox DLL imports**) and an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open.
+WinPerfWidget compiles into **two lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperfwidget.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**) and an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open.
 
 ```mermaid
 flowchart LR
@@ -160,11 +160,11 @@ flowchart LR
         ioctl["IOCTL_DISK_PERFORMANCE"]
         d3dkmt["D3DKMT (gdi32.dll)"]
         smbios["cpuid asm / SMBIOS / UEFI / ACPI"]
-        net["GetIfTable2 & Toolhelp32"]
+        net["GetIfEntry2 & NtQuerySystemInformation"]
         shm["Read-Only HWiNFO / AIDA64"]
     end
 
-    subgraph Daemon["winperfwidget.exe (~2.2 MB Private WS)"]
+    subgraph Daemon["winperfwidget.exe (~2.0 MB Private WS)"]
         core["Collector Loop & Spike Detector"]
         hist["Disk-Backed 3-Tier History (1s / 10s / 60s)"]
         pipe["Named Pipe IPC (WinPerfWidget_v1)"]
@@ -184,23 +184,23 @@ flowchart LR
     pipe <--> studio
 ```
 
-Using inbox **Perflib V2** (`advapi32.dll`), **`IOCTL_DISK_PERFORMANCE`**, **`D3DKMT`** (`gdi32.dll`), inline x86_64 **`cpuid`**, branchless **128-bit SSE2** pill compositing, linker **`/HEAP:65536,4096` + `/STACK:131072,4096`**, and **zero `nvml.dll`/`pdh.dll`/`d2d1.dll`/`dwrite.dll`/`D3D10Warp.dll`/`dxgi.dll`/`opengl32.dll`** in the background daemon cuts Private Bytes by **91%** (`31.09 MB → 2.79 MB`). Opening the Flyout or Studio lazily loads full `nvml.dll` inside `winperfwidget-ui.exe` for exact Watts, clocks, PCIe link width, and throttle reasons — and releases 100% of that memory the instant the window closes.
+Using inbox **Perflib V2** (`advapi32.dll`), **`IOCTL_DISK_PERFORMANCE`**, **`D3DKMT`** (`gdi32.dll`), inline x86_64 **`cpuid`**, branchless **128-bit SSE2** pill compositing, linker **`/HEAP:65536,4096` + `/STACK:131072,4096`**, and **zero `nvml.dll`/`pdh.dll`/`d2d1.dll`/`dwrite.dll`/`D3D10Warp.dll`/`dxgi.dll`/`opengl32.dll`** in the background daemon cuts Private Bytes by **91.5%** (`31.09 MB → 2.63 MB`). Opening the Flyout or Studio lazily loads full `nvml.dll` inside `winperfwidget-ui.exe` for exact Watts, clocks, PCIe link width, and throttle reasons — and releases 100% of that memory the instant the window closes.
 
 ---
 
 ## Measured Resource Footprint
 
-Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 6000 MT/s, NVIDIA RTX 5080):
+Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 6000 MT/s, NVIDIA RTX 5080). The v1.0.1 figures are with the taskbar pill visible and a full 7 days of history:
 
-| Metric | Before Micro-Opts | After Micro-Opts | Change |
+| Metric | Before Micro-Opts | v1.0.1 | Change |
 | --- | ---: | ---: | ---: |
-| **Daemon Task Manager "Memory" (Private WS)** | 27.96 MB | **2.21 MB** | **−92.1%** |
-| **Daemon Private Bytes (Commit)** | 31.09 MB | **2.79 MB** | **−91.0%** |
-| **Daemon Total Working Set** | 54.04 MB | **14.31 MB** | **−73.5%** |
-| **Daemon Binary (`winperfwidget.exe`)** | 5.29 MB | **1.23 MB** | **−76.7%** |
-| **Resident Threads / OS Handles** | 13 / 331 | **6 / 172** | **−54% / −48%** |
-| **Daemon PE Imports** | 22 DLLs | **12 DLLs** | **−45%** |
-| **Idle Daemon CPU** | ~0.04% | **~0.076%** *(under load)* | system-wide |
+| **Daemon Task Manager "Memory" (Private WS)** | 27.96 MB | **1.99 MB** | **−92.9%** |
+| **Daemon Private Bytes (Commit)** | 31.09 MB | **2.63 MB** | **−91.5%** |
+| **Daemon Total Working Set** | 54.04 MB | **13.3 MB** | **−75.4%** |
+| **Daemon Binary (`winperfwidget.exe`)** | 5.29 MB | **1.22 MB** | **−76.9%** |
+| **Resident Threads / OS Handles** | 13 / 331 | **6 / 180** | **−54% / −46%** |
+| **Daemon PE Imports** | 22 DLLs | **11 DLLs** | **−50%** |
+| **Idle Daemon CPU** *(system-wide)* | ~0.04% | **~0.01%** | **−75%** |
 | **On-Demand UI (`winperfwidget-ui.exe`)** | ~83–87 MB | **~83–87 MB** | *0 MB when closed* |
 
 ---

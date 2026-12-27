@@ -2,6 +2,20 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [1.0.1] — 2026-12-27
+### Fixed
+- **Taskbar pill missing at launch:** the pill now appears as soon as the app starts. Before, it stayed hidden until it was switched off and on again.
+- **Crash while the right-click menu was open:** leaving the pill or tray menu open for about two seconds ended the app.
+- **GPU usage with no window open:** shows the busiest engine instead of the sum of all engines.
+- **"Pause Telemetry" in the tray menu** now stops collecting instead of only showing a check mark.
+- **Spike attribution:** a program that started moments before a spike can now be named as its cause.
+
+### Changed
+- **Background process:** 86% less CPU, 84% fewer wakeups, and 53% less RAM (4.3 MB → 2.0 MB) with the pill visible and a full 7 days of history. Peak memory at startup drops from 33 MB to under 3 MB.
+- **Dashboard and flyout:** repaint when new data arrives instead of four times a second, and 24-hour and 7-day charts load in well under a second. Charts merge long ranges into at most 1,200 points; exports still keep every row.
+- **History files:** rows are appended and files are rotated by rename instead of being rewritten every 5 minutes. Up to two full windows (`*.prev.jsonl`) can be on disk.
+- **With no window open:** processes are only listed when a spike has to be explained, and GPU engines other than 3D and the busiest one refresh every few seconds.
+
 ## [1.0.0] — 2026-12-27
 ### Added
 - **Pure Native Rust Architecture:** Single ~5 MB stripped LTO binary (`+crt-static`, zero runtime dependencies, zero Electron/WebView2/.NET/WMI polling).
