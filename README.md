@@ -1,45 +1,203 @@
+<div align="center">
+
+<img src="icons/icon.png" alt="WinPerfWidget icon" width="96" height="96" />
+
 # WinPerfWidget
 
-An ultra-lightweight, **100% pure native Rust** Windows 11 taskbar performance widget and historical telemetry studio — inspired by the Windows 11 Weather taskbar pill and Task Manager Performance view, with deep history, rich customization, and minimal resource usage.
+**An ultra-lightweight, 100% pure native Rust Windows 11 taskbar performance widget and 7-day historical telemetry studio.**
 
-- **License:** [MIT License](LICENSE) (free, permissive open source)
-- **Distribution:** Exclusive **Microsoft Store** release (signed by Microsoft, automatic updates, `$0` SmartScreen-free install)
-- **Privacy:** [100% Local & Private — zero telemetry, zero cloud calls](PRIVACY.md)
-- **Security & Provenance:** [SECURITY.md](SECURITY.md)
+Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance view — built with zero Electron, zero WebView2, zero WMI polling, and zero cloud telemetry.
+
+[![Windows CI](https://github.com/kabronkline/winperfwidget/actions/workflows/ci.yml/badge.svg)](https://github.com/kabronkline/winperfwidget/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Language: Pure Rust](https://img.shields.io/badge/Language-Pure%20Rust-orange.svg)](Cargo.toml)
+[![Platform: Windows 11 / 10 x64](https://img.shields.io/badge/Platform-Windows%2011%20%7C%2010%20(x64)-0078D4.svg)](#installation)
+[![Microsoft Store: In Certification](https://img.shields.io/badge/Microsoft%20Store-In%20Certification-00A4EF.svg)](https://apps.microsoft.com/detail/9PGWNKCT78K6)
+[![Privacy: Zero Telemetry](https://img.shields.io/badge/Privacy-Zero%20Telemetry-2ea44f.svg)](PRIVACY.md)
+
+[Screenshots](#screenshots) · [Why WinPerfWidget?](#why-winperfwidget) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#measured-resource-footprint) · [Installation](#installation) · [Build](#building-from-source) · [Privacy & Security](#privacy-security--provenance)
+
+<br />
+
+<img src="docs/screenshots/cpu-logical-processors.png" alt="WinPerfWidget Performance & History Studio showing a 24-core logical processor grid with live RAPL power and per-core clock speeds" width="920" />
+
+</div>
 
 ---
 
-## Highlights
+## Screenshots
 
-- **Tiny Pure Rust Footprint:** Single ~5 MB stripped LTO binary with statically linked MSVC CRT (`+crt-static`). Zero Electron, WebView2, .NET, Node, or WMI polling.
-- **Taskbar Pill (Direct2D + DirectWrite):** Translucent pill in the Windows 11 Weather taskbar slot (supports Left, Center-Left, Right, or draggable Floating, multi-monitor, hover-to-open, fullscreen auto-hide, alert highlighting, and customizable `Sparkline` / `Bars` / `Ring` / `Value` metrics including `CPU W`).
-- **On-Demand Rich Flyout:** Anchored Fluent flyout with quick `1m` / `5m` / `15m` / `1h` switcher, Pin toggle, `Esc` dismiss, and clickable cards that jump directly to detailed views. In **Ultra-Light** mode, closing the flyout or dashboard releases 100% of its UI memory.
-- **Exact Windows 11 Theme & Accent Sync:** Automatically reads `AppsUseLightTheme`, `SystemUsesLightTheme`, `EnableTransparency`, `ColorPrevalence`, and `DWM\AccentColor` / `AccentPalette` so the Dashboard matches Windows Apps while the Taskbar Pill & Flyout match your Taskbar/Shell theme.
-- **Deep Subsystem Views:**
-  - **Overview:** Editable 3-column bento layout.
-  - **CPU:** Task Manager-style Logical Processor grid (e.g., 6×4 for 24 cores), Overall, Core Bars, Heatmap, synchronized crosshair across all cores, Kernel/Interrupt/DPC breakdown, live **RAPL Package & Per-Core Power (W)**, **per-core actual MHz**, **parking status**, and **C1/C2/C3 residency**.
-  - **Memory:** Interactive composition bar, Commit/Cached overlays, SMBIOS Type 17 DIMM details (type, speed, voltage, part number, slots).
-  - **Disks:** Active %, Read/Write MB/s, IOPS, latency, queue depth, NVMe/SSD volume capacity bars.
-  - **Network:** Dual Receive/Send throughput (`bps` or `B/s`), packets/s, errors, link speed, IPv4/IPv6/MAC.
-  - **GPU:** 2×2 switchable engines (`3D`, `Copy`, `Video Decode`, `Video Encode`, `Compute`, `Mem Ctrl`, `Temp`, `Power`, `Fan`), VRAM, thermal/power overlay, plus live **NVML Fan RPM**, **PCIe Gen/Width**, **max boost clocks**, **slowdown/shutdown thermal limits**, and **clock throttle reasons**.
-  - **Sensors & Firmware:** Built-in zero-admin silicon sensors, laptop battery status, full **UEFI / BIOS / SMBIOS / Secure Boot / POST time / TPM 2.0 / ACPI table** inventory, plus automatic read-only **HWiNFO64 & AIDA64 Shared Memory** bridge for motherboard case fans (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset temps, CPU `Tctl/Tdie`, voltages, and NVMe temps.
-  - **History & Compare:** 3-tier persistent storage (`1s` raw for 1h, `10s` min/avg/max for 24h, `60s` min/avg/max for 7d), multi-metric overlay (normalized or absolute), brush drag-to-zoom, threshold spike detection with top-process attribution, and CSV/JSON export.
-  - **Processes:** Live searchable & sortable top processes monitor.
-  - **7-Tab Customize Studio:** 7 theme presets, 4 built-in + custom saved profiles, JSON import/export, Taskbar Pill Metric Composer, per-subsystem RGB color pickers, chart styles (`Area`, `Spline`, `Line`, `Step`, `Bars`), polling rate (`500ms`–`5s`), retention (`1–7d`), units (`°C`/`°F`, `bps`/`B/s`), alert thresholds, and About & Privacy.
+<p align="center">
+  <img src="docs/screenshots/flyout.png" alt="WinPerfWidget on-demand dark Fluent flyout showing CPU, Memory, GPU, Storage, Network, and Top Processes" width="420" />
+  <br />
+  <sub><em>On-demand Fluent flyout — click the taskbar pill to glance at live sparklines, switch time windows (1m–1h), pin, or jump straight into any subsystem view.</em></sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/sensors-firmware.png" alt="Sensors and Firmware view showing per-core RAPL watts, NVML GPU thermals/fan RPM/PCIe link, and SMBIOS/UEFI/ACPI inventory" />
+      <p align="center"><sub><strong>Sensors &amp; Firmware</strong> — Zero-admin RAPL package &amp; per-core watts, live NVML GPU thermals/fan RPM/PCIe link, UEFI Secure Boot, POST time, TPM 2.0, and ACPI tables.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/history-compare.png" alt="History and Compare view showing multi-metric overlay chart with spike detection and CSV/JSON export" />
+      <p align="center"><sub><strong>History &amp; Compare</strong> — 3-tier persistent 7-day history (1s / 10s / 60s), normalized multi-metric overlay, drag-to-zoom, spike attribution, and CSV/JSON export.</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/customize-studio.png" alt="Customize Studio showing built-in Windows 11 theme presets, workspace profiles, and JSON backup/reset" />
+      <p align="center"><sub><strong>Customize Studio</strong> — 7 theme presets, 4 built-in + custom workspace profiles, Taskbar Pill Metric Composer, per-subsystem colors, polling rate, alerts, and JSON import/export.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/cpu-logical-processors.png" alt="CPU view displaying 24-core logical processor graphs, utilization, clock speeds, RAPL power, and cache hierarchy" />
+      <p align="center"><sub><strong>CPU Logical Processors</strong> — Task Manager-inspired core grid (auto-layout, 4/6/8 columns), Overall, Core Bars, Heatmap, parking status, C1/C2/C3 residency, and synchronized crosshair.</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Why WinPerfWidget?
+
+| Capability | WinPerfWidget | Windows Task Manager | Electron / WebView2 Widgets |
+| --- | :---: | :---: | :---: |
+| **Idle Daemon RAM (Private Bytes)** | **~31 MB** *(includes `nvml.dll`)* | ~60–120 MB *(window open)* | 150–400+ MB |
+| **Idle Daemon CPU** | **~0.04%** system-wide | ~0.5–2% *(polling open)* | ~1–4% |
+| **Taskbar Pill + Quick Flyout** | Yes *(Direct2D + DirectWrite)* | No | Varies |
+| **Frees 100% of UI Memory on Close** | Yes *(ephemeral UI processes)* | N/A | No |
+| **Persistent 7-Day History** | Yes *(3-tier JSONL + CSV/JSON)* | No *(60s only)* | Rarely |
+| **Spike Detection + Process Attribution** | Yes | No | Rarely |
+| **RAPL Power, NVML, SMBIOS & UEFI** | Yes *(zero-admin)* | Partial | Rarely |
+| **Windows 11 Theme & Accent Sync** | Yes *(Shell + Apps independently)* | Yes | Partial |
+| **Kernel Drivers Required** | **None** *(read-only bridges optional)* | None | Varies |
+| **Open Source License** | **MIT** | Proprietary | Varies |
+
+---
+
+## Installation
+
+### Microsoft Store (Recommended)
+
+WinPerfWidget is distributed exclusively through the **Microsoft Store** for free, Microsoft-managed code signing (`$0`), zero SmartScreen warnings, and automatic Windows updates.
+
+- **Store Page:** [https://apps.microsoft.com/detail/9PGWNKCT78K6](https://apps.microsoft.com/detail/9PGWNKCT78K6)
+- **Store Deep Link:** `ms-windows-store://pdp/?productid=9PGWNKCT78K6`
+
+> **Status:** `v1.0.0` is currently **In certification** on the Microsoft Store and will go live automatically once approved.
+
+### Build From Source
+
+If you prefer to compile locally, see [Building From Source](#building-from-source) below.
+
+---
+
+## Features
+
+### Taskbar Pill & On-Demand Flyout
+- Translucent **Direct2D + DirectWrite** taskbar pill (`UpdateLayeredWindow`) anchored Left, Center-Left, Right, or draggable Floating — with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
+- Customizable metric slots (`Sparkline`, `Bars`, `Ring`, `Value`) including CPU %, CPU W, RAM, GPU %, GPU Temp, Disk, and Network.
+- Anchored Fluent **Flyout** with `1m` / `5m` / `15m` / `1h` switcher, Pin toggle, `Esc` dismiss, and clickable cards that jump directly to the full view.
+- Closing the Flyout or Dashboard tears down its child process completely, returning 100% of UI memory to Windows.
+
+### Deep Subsystem Views
+- **Overview** — Editable 3-column bento dashboard.
+- **CPU** — Logical Processor grid (e.g., 6×4 for 24 threads), Overall, Core Bars, Heatmap, synchronized crosshair across every core, Kernel/Interrupt/DPC breakdown, live **RAPL package & per-core power (W)**, **per-core actual MHz**, **parking status**, and **C1/C2/C3 residency**.
+- **Memory** — Interactive composition bar, Commit/Cached/Hardware Reserved breakdown, and SMBIOS Type 17 DIMM details (type, speed, voltage, part number, populated slots).
+- **Disks** — Active %, Read/Write MB/s, IOPS, average response latency, queue depth, and automatic NVMe/SSD volume-to-drive-letter mapping.
+- **Network** — Dual Receive/Send throughput (`bps` or `B/s`), packets/s, errors, link speed, and IPv4/IPv6/MAC details.
+- **GPU** — Switchable 2×2 engines (`3D`, `Copy`, `Video Decode`, `Video Encode`, `Compute`, `Mem Ctrl`, `Temp`, `Power`, `Fan`), VRAM, power/thermal overlays, plus live **NVML Fan RPM**, **PCIe Gen/Width**, **max boost clocks**, **slowdown/shutdown thermal limits**, **P-State**, and **throttle reasons**.
+- **Sensors & Firmware** — Built-in zero-admin silicon sensors, laptop battery status, and full **UEFI / BIOS / SMBIOS / Secure Boot / POST time / TPM 2.0 / ACPI table** inventory.
+- **History & Compare** — 3-tier persistent storage (`1s` raw for 1h, `10s` min/avg/max for 24h, `60s` min/avg/max for 7d), normalized or absolute multi-metric overlays, brush drag-to-zoom, threshold spike detection with top-process attribution, and CSV/JSON export.
+- **Processes** — Live searchable and sortable top processes monitor.
+
+### Windows 11 Theme Sync & Customize Studio
+- Automatically tracks `AppsUseLightTheme`, `SystemUsesLightTheme`, `EnableTransparency`, `ColorPrevalence`, and `DWM\AccentColor` / `AccentPalette` — so the Dashboard follows Windows App mode while the Taskbar Pill and Flyout follow your Taskbar/Shell theme independently.
+- **7-tab Customize Studio** with 7 built-in theme presets (`Windows 11 Light`, `Windows 11 Dark`, `Mica Midnight`, `OLED Black`, `Cyber Telemetry`, and more), 4 built-in + custom saved workspace profiles, JSON config import/export, chart styles (`Area`, `Spline`, `Line`, `Step`, `Bars`), polling interval (`500ms`–`5s`), retention (`1–7d`), units (`°C`/`°F`, `bps`/`B/s`), alert thresholds, and About & Privacy.
+
+<details>
+<summary><strong>Optional: Motherboard Case Fans &amp; Temps (HWiNFO64 / AIDA64 Read-Only Bridge)</strong></summary>
+
+<br />
+
+Windows 11 blocks non-admin user-mode access to Ring-0 Super I/O chips (e.g., Nuvoton NCT6687D). WinPerfWidget **never installs a kernel driver** — instead, it automatically detects and reads these local shared-memory bridges in read-only mode when enabled:
+
+- **HWiNFO64:** `Settings → Shared Memory Support → Enable`
+- **AIDA64:** `Preferences → Hardware Monitoring → External Applications → Enable Shared Memory`
+
+This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset temperatures, CPU `Tctl/Tdie`, rail voltages, and NVMe temperatures with zero added bloat.
+
+</details>
+
+<details>
+<summary><strong>CLI Flags &amp; <code>winperfwidget://</code> Deep Links</strong></summary>
+
+<br />
+
+| Invocation | Behavior |
+| --- | --- |
+| `winperfwidget.exe` | Starts daemon (and opens Dashboard on first launch); toggles Flyout if already running |
+| `winperfwidget.exe --background` | Starts daemon silently in the taskbar/tray (used by `StartupTask`) |
+| `winperfwidget.exe --ui flyout` | Opens the on-demand Flyout UI process |
+| `winperfwidget.exe --ui dashboard --tab <slug>` | Opens the Performance &amp; History Studio directly to a tab (`overview`, `cpu`, `memory`, `disk-0`, `net-0`, `gpu-0`, `sensors`, `history`, `processes`, `customize`) |
+| `winperfwidget.exe --diag-telemetry [file]` | Prints a live hardware inventory &amp; sample diagnostic report |
+| `winperfwidget.exe --quit` | Cleanly shuts down the running daemon |
+| `winperfwidget://tab/sensors` | Protocol deep link — opens directly to the requested tab |
+
+</details>
+
+---
+
+## Architecture
+
+WinPerfWidget compiles to a **single ~5 MB static-CRT Rust executable** that runs as a lightweight resident daemon and spawns ephemeral on-demand UI processes only when you open the Flyout or Dashboard.
+
+```mermaid
+flowchart LR
+    subgraph Collectors["Native Zero-WMI Telemetry"]
+        pdh["PDH & RAPL"]
+        smbios["SMBIOS / UEFI / ACPI"]
+        nvml["Optional nvml.dll"]
+        net["GetIfTable2 & Toolhelp32"]
+        shm["Read-Only HWiNFO / AIDA64"]
+    end
+
+    subgraph Daemon["Resident Daemon (~31 MB private RAM)"]
+        core["Collector Loop & Spike Detector"]
+        hist["3-Tier History Store (1s / 10s / 60s JSONL)"]
+        pipe["Named Pipe IPC (WinPerfWidget_v1)"]
+        pill["Direct2D / DirectWrite Pill & System Tray"]
+    end
+
+    subgraph Ephemeral["On-Demand UI Processes (freed on close)"]
+        flyout["Flyout (--ui flyout)"]
+        studio["Studio (--ui dashboard)"]
+    end
+
+    Collectors --> core
+    core --> hist
+    core --> pill
+    core <--> pipe
+    pipe <--> flyout
+    pipe <--> studio
+```
+
+Using `D2D1_RENDER_TARGET_TYPE_SOFTWARE` for the taskbar pill and skipping `CreateDXGIFactory1` when NVML finds GPUs avoids loading heavy Direct3D shader-compiler DLLs into the background daemon — cutting daemon private memory in half.
 
 ---
 
 ## Measured Resource Footprint
 
-Measured on Windows 11 26H2 (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5, RTX 5080):
+Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 6000 MT/s, NVIDIA RTX 5080):
 
 | Metric | Value |
 | --- | --- |
-| Release Binary Size (`winperfwidget.exe`) | **~5.0 MB** (`+crt-static`, stripped thin-LTO) |
-| Idle Daemon CPU | **~0.04%** system-wide (~1% of 1 core) |
-| Idle Daemon RAM | **~49 MB** Working Set / **~31 MB** Private Bytes (~22 MB is NVIDIA `nvml.dll`) |
-| Flyout Open RAM (exits cleanly on close) | **~83 MB** Working Set |
-| Dashboard Open RAM (exits cleanly on close) | **~87 MB** Working Set |
+| Release Binary Size (`winperfwidget.exe`) | **5.28 MB** (`+crt-static`, stripped thin-LTO) |
+| MSIX Package Size | **2.74 MB** |
+| Idle Daemon CPU | **~0.043%** system-wide |
+| Idle Daemon RAM | **~49.7 MB** Working Set / **~30.9 MB** Private Bytes *(~22 MB is NVIDIA `nvml.dll`)* |
+| Flyout Open RAM *(exits cleanly on close)* | **~83.1 MB** Working Set |
+| Dashboard Open RAM *(exits cleanly on close)* | **~86.8 MB** Working Set |
 
 ---
 
@@ -51,24 +209,21 @@ Measured on Windows 11 26H2 (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5, RTX 5080):
 | `Ctrl + 1..9` | Jump to Overview, CPU, Memory, Disk, Network, GPU, Sensors, History, Processes |
 | `Ctrl + ,` | Open Customize Studio |
 | `Ctrl + E` | Export current history window as CSV |
-| `F1` | Open About & Privacy |
-| `Esc` (Flyout) | Dismiss unpinned flyout |
+| `F1` | Open About &amp; Privacy |
+| `Esc` *(Flyout)* | Dismiss unpinned flyout |
 | Drag / Double-Click | Brush-zoom any chart / reset zoom |
-
----
-
-## Optional: Motherboard Case Fans & Temps (HWiNFO64 / AIDA64 Bridge)
-
-Windows 11 blocks non-admin user-mode access to Ring-0 Super I/O chips (e.g., Nuvoton NCT6687D). WinPerfWidget never installs a kernel driver; instead, it automatically reads these local shared-memory bridges in read-only mode when enabled:
-
-- **HWiNFO64:** `Settings → Shared Memory Support → Enable`
-- **AIDA64:** `Preferences → Hardware Monitoring → External Applications → Enable Shared Memory`
 
 ---
 
 ## Building From Source
 
-Requires Windows 10/11 (x64), [Rust](https://rustup.rs/) (`stable`, `x86_64-pc-windows-msvc`), and Visual Studio C++ Build Tools + Windows 10/11 SDK. Node.js is only required to regenerate icons or build the MSIX Store package.
+### Prerequisites
+- Windows 10 or Windows 11 (x64)
+- [Rust](https://rustup.rs/) (`stable`, `x86_64-pc-windows-msvc`)
+- Visual Studio C++ Build Tools + Windows 10/11 SDK
+- Node.js *(optional — only needed to regenerate icons or package the MSIX)*
+
+### Build, Test &amp; Verify
 
 ```powershell
 # Run unit tests
@@ -77,14 +232,25 @@ cargo test
 # Build optimized static-CRT release binary
 cargo build --release --target x86_64-pc-windows-msvc
 
-# Verify zero non-inbox MSVC runtime DLL imports
+# Verify zero non-inbox MSVC runtime DLL imports (e.g. no VCRUNTIME140.dll)
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
 
-# Package unsigned Microsoft Store MSIX + .msixupload
+# Package unsigned Microsoft Store MSIX + .msixupload bundle
 node scripts/build-msix.mjs --skip-build
+
+# Optional: self-signed local sideload test (dev only — never upload to Partner Center)
+powershell -ExecutionPolicy Bypass -File scripts\test-msix-local.ps1
 ```
 
-See [docs/MICROSOFT_STORE_MSIX.md](docs/MICROSOFT_STORE_MSIX.md) for Microsoft Partner Center submission notes, local sideload testing, and automated CI publishing.
+For Microsoft Partner Center submission notes (`runFullTrust` justification) and automated CI publishing, see [docs/MICROSOFT_STORE_MSIX.md](docs/MICROSOFT_STORE_MSIX.md).
+
+---
+
+## Privacy, Security &amp; Provenance
+
+- **100% Local:** Zero outbound network calls, zero analytics, zero crash reporting, zero ads. Full policy in [PRIVACY.md](PRIVACY.md).
+- **Least Privilege:** Runs strictly as `asInvoker` with no kernel drivers, no global input hooks, and `StartupTask` disabled by default (`Enabled="false"`) until explicitly opted in.
+- **Supply-Chain Integrity:** GitHub Releases include full source archives, `SHA512SUMS.txt`, and **SLSA Build Provenance Attestations** generated by GitHub Actions. See [SECURITY.md](SECURITY.md) for verification instructions and vulnerability reporting.
 
 ---
 
@@ -92,14 +258,29 @@ See [docs/MICROSOFT_STORE_MSIX.md](docs/MICROSOFT_STORE_MSIX.md) for Microsoft P
 
 ```text
 ├── .cargo/                 # Static CRT (+crt-static) linker config
-├── .github/workflows/      # Windows CI, release cache warmer & Microsoft Store release pipeline
-├── docs/                   # Microsoft Store MSIX submission & automation guide
-├── icons/                  # Brand icon (.png, multi-size .ico, 32x32 RGBA)
+├── .github/workflows/      # Windows CI, cache warmer & automated Microsoft Store release pipeline
+├── docs/                   # Microsoft Store MSIX guide & README screenshots
+├── icons/                  # Brand icon (.png, multi-size .ico, tray PNG, 32x32 RGBA)
 ├── msix/                   # AppxManifest.xml template
-├── scripts/                # Icon generator, MSIX packager, PE import verifier & CI build script
-├── src/                    # Pure native Rust daemon, Direct2D pill, telemetry, history, IPC & egui UI
+├── scripts/                # Icon generator, MSIX packager, PE import verifier & CI script
+├── src/
+│   ├── telemetry/          # Zero-WMI collectors (inventory, PDH/RAPL, NVML, network, processes, ext_sensors, system_state)
+│   ├── ui/                 # Ephemeral egui/glow Flyout, Studio dashboard, charts & 9 views
+│   └── win32/              # Daemon loop, Direct2D/DirectWrite taskbar pill, tray & DWM helpers
 ├── build.rs                # Embedded Windows icon, version metadata & PerMonitorV2 manifest
+├── CHANGELOG.md            # Release history
+├── CONTRIBUTING.md         # Local dev workflow & contribution guidelines
 ├── LICENSE                 # MIT License
-├── PRIVACY.md              # 100% local privacy policy
-└── SECURITY.md             # Security architecture & provenance verification
+├── PRIVACY.md              # Zero-telemetry privacy policy
+└── SECURITY.md             # Security posture & provenance verification
 ```
+
+---
+
+## Contributing &amp; Changelog
+
+Contributions, bug reports, and feature ideas are welcome! Check [CONTRIBUTING.md](CONTRIBUTING.md) to get started, browse [CHANGELOG.md](CHANGELOG.md) for release notes, or open an issue on [GitHub Issues](https://github.com/kabronkline/winperfwidget/issues).
+
+## License
+
+Released under the [MIT License](LICENSE) — © 2026 Kabron Kline.
