@@ -1,0 +1,194 @@
+name: Build & Publish WinPerfWidget (Microsoft Store)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      publish_release:
+        description: 'Publish source release & checksums to GitHub Releases'
+        type: boolean
+        required: false
+        default: true
+      publish_ms_store:
+        description: 'Submit MSIX to Microsoft Store when PARTNER_CENTER_* secrets are set'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Prepare draft GitHub Release for staging
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release == true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "WinPerfWidget $RELEASE_TAG" \
+              --notes "Release build in progress..."
+          fi
+
+  build-win:
+    needs: prepare-release
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync version in Cargo.toml from release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            TARGET_VERSION="$VERSION" node -e '
+              const fs = require("fs");
+              const p = "Cargo.toml";
+              let t = fs.readFileSync(p, "utf8");
+              t = t.replace(/^version\s*=\s*"[^"]+"/m, `version = "${process.env.TARGET_VERSION}"`);
+              fs.writeFileSync(p, t);
+              console.log("Synced Cargo.toml version:", process.env.TARGET_VERSION);
+            '
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-v1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Pure Rust Windows release binary, run tests & verify static CRT imports
+        shell: bash
+        run: bash scripts/ci-build.sh
+
+      - name: Build unsigned Microsoft Store MSIX & .msixupload bundle
+        shell: bash
+        env:
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          node scripts/build-msix.mjs --skip-build --exe=target/x86_64-pc-windows-msvc/release/winperfwidget.exe
+
+      - name: Upload Microsoft Store MSIX artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-msix-store-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          path: |
+            release/*.msix
+            release/*.msixupload
+          if-no-files-found: ignore
+
+      - name: Setup Microsoft Store Developer CLI
+        if: ${{ github.event_name != 'workflow_dispatch' || (inputs.publish_release == true && inputs.publish_ms_store == true) }}
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: Publish MSIX to Microsoft Store (when Partner Center Entra ID secrets configured)
+        if: ${{ github.event_name != 'workflow_dispatch' || (inputs.publish_release == true && inputs.publish_ms_store == true) }}
+        shell: pwsh
+        env:
+          PARTNER_CENTER_TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
+          PARTNER_CENTER_SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+          PARTNER_CENTER_CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
+          PARTNER_CENTER_CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+          MS_STORE_APP_ID: ${{ secrets.MS_STORE_APP_ID }}
+        run: |
+          $missing = @($env:PARTNER_CENTER_TENANT_ID, $env:PARTNER_CENTER_SELLER_ID, $env:PARTNER_CENTER_CLIENT_ID, $env:PARTNER_CENTER_CLIENT_SECRET, $env:MS_STORE_APP_ID | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+          if ($missing) {
+            Write-Host "Partner Center secrets or MS_STORE_APP_ID not configured yet; skipping automated Microsoft Store publish. Download the windows-msix-store artifact to upload manually for the first submission."
+            exit 0
+          }
+          $msixUpload = Get-ChildItem "release/*.msixupload" | Select-Object -First 1
+          if (-not $msixUpload) {
+            Write-Error "No .msixupload package found in release/"
+            exit 1
+          }
+          msstore reconfigure `
+            --tenantId $env:PARTNER_CENTER_TENANT_ID `
+            --sellerId $env:PARTNER_CENTER_SELLER_ID `
+            --clientId $env:PARTNER_CENTER_CLIENT_ID `
+            --clientSecret $env:PARTNER_CENTER_CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Publishing $($msixUpload.FullName) to Microsoft Store app $($env:MS_STORE_APP_ID)..."
+          msstore publish $msixUpload.FullName --appId $env:MS_STORE_APP_ID --replacePackages --uploadTimeout 600
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish-release:
+    needs: [build-win]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release == true }}
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src-checkout
+
+      - name: Generate open-source archives & SHA512SUMS.txt
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          mkdir -p artifacts
+          git -C src-checkout archive --format=zip --prefix="WinPerfWidget-${VERSION}-source/" HEAD > "artifacts/WinPerfWidget-${VERSION}-source.zip"
+          git -C src-checkout archive --format=tar.gz --prefix="WinPerfWidget-${VERSION}-source/" HEAD > "artifacts/WinPerfWidget-${VERSION}-source.tar.gz"
+          cp src-checkout/LICENSE artifacts/LICENSE
+          cp src-checkout/SECURITY.md artifacts/SECURITY.md
+          cp src-checkout/PRIVACY.md artifacts/PRIVACY.md
+          (
+            cd artifacts
+            sha512sum WinPerfWidget-*.zip WinPerfWidget-*.tar.gz > SHA512SUMS.txt
+          )
+          cat artifacts/SHA512SUMS.txt
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          NOTES_FILE="release-notes.md"
+          printf "WinPerfWidget %s — Exclusive Microsoft Store release (pure native Rust, MIT open-source license).\n\nInstall via the **Microsoft Store** (Store-signed, automatic updates, zero SmartScreen warnings). Full source archives, privacy policy, security policy, and SHA-512 checksums are attached below.\n\n### SHA512SUMS.txt\n\`\`\`\n%s\n\`\`\`\n" "$RELEASE_TAG" "$(cat artifacts/SHA512SUMS.txt)" > "$NOTES_FILE"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --title "WinPerfWidget $RELEASE_TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$RELEASE_TAG" artifacts/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "WinPerfWidget $RELEASE_TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
+          rm -f "$NOTES_FILE"

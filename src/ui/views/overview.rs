@@ -1,0 +1,295 @@
+use crate::config::OverviewCardKind;
+use crate::format::{format_bytes, format_net_rate, format_rate_bytes, format_temp, format_time_hhmmss};
+use crate::ui::charts::draw_sparkline;
+use crate::ui::dashboard::{ActiveTab, DashboardApp};
+use crate::ui::theme::{card_frame, with_alpha, ResolvedPalette};
+use egui::{Align2, Color32, FontId, Pos2, RichText, Sense, Vec2};
+
+pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Overview").size(26.0).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let lbl = if app.overview_edit_mode { "Done Editing" } else { "Edit Layout" };
+            if ui.button(RichText::new(lbl).size(12.0)).clicked() {
+                app.overview_edit_mode = !app.overview_edit_mode;
+                if !app.overview_edit_mode {
+                    app.send_config();
+                }
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    if app.overview_edit_mode {
+        card_frame(palette).show(ui, |ui| {
+            ui.label(RichText::new("Customize Overview Cards (toggle, reorder, or change column width 1–3)").size(12.0).strong());
+            ui.add_space(6.0);
+            let len = app.config.dashboard.overview_cards.len();
+            let mut move_op: Option<(usize, usize)> = None;
+            let mut changed = false;
+            for i in 0..len {
+                let c = &mut app.config.dashboard.overview_cards[i];
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut c.enabled, c.kind.label()).changed() {
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(format!("{}x", c.span)).clicked() {
+                            c.span = (c.span % 3) + 1;
+                            changed = true;
+                        }
+                        if i + 1 < len && ui.small_button("↓").clicked() {
+                            move_op = Some((i, i + 1));
+                        }
+                        if i > 0 && ui.small_button("↑").clicked() {
+                            move_op = Some((i, i - 1));
+                        }
+                    });
+                });
+            }
+            if let Some((a, b)) = move_op {
+                app.config.dashboard.overview_cards.swap(a, b);
+                changed = true;
+            }
+            if changed {
+                app.send_config();
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    let cards: Vec<_> = app
+        .config
+        .dashboard
+        .overview_cards
+        .iter()
+        .filter(|c| c.enabled)
+        .cloned()
+        .collect();
+
+    let total_w = ui.available_width();
+    let gap = 10.0;
+    let col_w = ((total_w - gap * 2.0) / 3.0).max(200.0);
+
+    // Pack cards into 3-column bento rows
+    let mut idx = 0;
+    let mut nav_to: Option<ActiveTab> = None;
+    while idx < cards.len() {
+        let mut row_cards = Vec::new();
+        let mut used_cols = 0u8;
+        while idx < cards.len() {
+            let span = cards[idx].span.clamp(1, 3);
+            if !row_cards.is_empty() && used_cols + span > 3 {
+                break;
+            }
+            row_cards.push((cards[idx].kind, span));
+            used_cols += span;
+            idx += 1;
+            if used_cols >= 3 {
+                break;
+            }
+        }
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (kind, span) in row_cards {
+                let w = col_w * span as f32 + gap * (span as f32 - 1.0);
+                ui.allocate_ui(Vec2::new(w, 152.0), |ui| {
+                    ui.set_min_width(w);
+                    ui.set_max_width(w);
+                    if let Some(t) = draw_bento_card(app, ui, palette, kind, w) {
+                        nav_to = Some(t);
+                    }
+                });
+            }
+        });
+        ui.add_space(gap);
+    }
+
+    if let Some(t) = nav_to {
+        app.active_tab = t;
+    }
+}
+
+fn draw_bento_card(
+    app: &DashboardApp,
+    ui: &mut egui::Ui,
+    palette: &ResolvedPalette,
+    kind: OverviewCardKind,
+    w: f32,
+) -> Option<ActiveTab> {
+    let mut nav = None;
+    let cpu_vals: Vec<f64> = app.live_history.iter().map(|p| p.cpu_pct as f64).collect();
+    let mem_vals: Vec<f64> = app.live_history.iter().map(|p| p.mem_pct as f64).collect();
+    let gpu_vals: Vec<f64> = app.live_history.iter().map(|p| p.gpu_pct as f64).collect();
+
+    let resp = card_frame(palette).show(ui, |ui| {
+        ui.set_min_height(126.0);
+        ui.set_min_width((w - 26.0).max(120.0));
+        match kind {
+            OverviewCardKind::CpuSummary => {
+                ui.label(RichText::new("CPU").size(12.0).strong().color(palette.cpu));
+                if let Some(s) = &app.latest {
+                    ui.label(RichText::new(format!("{:.0}%  {:.2} GHz", s.cpu.total_pct, s.cpu.speed_ghz)).size(20.0).strong());
+                }
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                draw_sparkline(ui.painter(), r, &cpu_vals, 100.0, palette.cpu, palette.bg_elevated, with_alpha(palette.cpu, 0.5), 0.24);
+                nav = Some(ActiveTab::Cpu);
+            }
+            OverviewCardKind::MemoryComposition => {
+                ui.label(RichText::new("Memory").size(12.0).strong().color(palette.memory));
+                if let Some(s) = &app.latest {
+                    ui.label(RichText::new(format!("{:.0}%  ({}/{})", s.memory.used_pct, format_bytes(s.memory.used_bytes), format_bytes(s.memory.total_bytes))).size(17.0).strong());
+                }
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                draw_sparkline(ui.painter(), r, &mem_vals, 100.0, palette.memory, palette.bg_elevated, with_alpha(palette.memory, 0.5), 0.24);
+                nav = Some(ActiveTab::Memory);
+            }
+            OverviewCardKind::GpuThermalsPower => {
+                ui.label(RichText::new("GPU 0").size(12.0).strong().color(palette.gpu));
+                if let Some(g) = app.latest.as_ref().and_then(|s| s.gpus.first()) {
+                    let temp = g.temp_c.map(|t| format_temp(t, app.config.telemetry.temp_unit)).unwrap_or_default();
+                    let pwr = g.power_w.map(|p| format!("{:.0}W", p)).unwrap_or_default();
+                    ui.label(RichText::new(format!("{:.0}%  {}  {}", g.util_pct, temp, pwr)).size(19.0).strong());
+                }
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                draw_sparkline(ui.painter(), r, &gpu_vals, 100.0, palette.gpu, palette.bg_elevated, with_alpha(palette.gpu, 0.5), 0.24);
+                nav = Some(ActiveTab::Gpu(0));
+            }
+            OverviewCardKind::CpuCoreMatrix => {
+                ui.label(RichText::new("CPU Logical Processors").size(12.0).strong().color(palette.cpu));
+                ui.add_space(4.0);
+                if let Some(s) = &app.latest {
+                    let n = s.cpu.cores_pct.len().max(1);
+                    let cols = if n >= 24 { 6 } else { 4 };
+                    let rows = (n + cols - 1) / cols;
+                    let gap = 4.0;
+                    let cw = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(20.0);
+                    let ch = ((92.0 - gap * (rows - 1) as f32) / rows as f32).max(16.0);
+                    for r in 0..rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for c in 0..cols {
+                                let i = r * cols + c;
+                                if i >= n { continue; }
+                                let v = s.cpu.cores_pct[i];
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::hover());
+                                let bg = with_alpha(palette.cpu, 0.12 + (v / 100.0) * 0.72);
+                                ui.painter().rect_filled(rect, 3.0, bg);
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{:.0}%", v),
+                                    FontId::proportional(10.0),
+                                    if v > 60.0 { Color32::WHITE } else { palette.text_primary },
+                                );
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
+                }
+                nav = Some(ActiveTab::Cpu);
+            }
+            OverviewCardKind::StorageIo => {
+                ui.label(RichText::new("Storage Drives").size(12.0).strong().color(palette.disk));
+                ui.add_space(4.0);
+                if let Some(s) = &app.latest {
+                    for d in &app.inventory.disks {
+                        let ds = s.disks.iter().find(|x| x.index == d.index);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  —  {:.0}%  (R: {} / W: {})",
+                                d.display_title(),
+                                ds.map(|x| x.active_pct).unwrap_or(0.0),
+                                format_rate_bytes(ds.map(|x| x.read_bps).unwrap_or(0.0)),
+                                format_rate_bytes(ds.map(|x| x.write_bps).unwrap_or(0.0))
+                            ))
+                            .size(11.5),
+                        );
+                    }
+                }
+                nav = Some(ActiveTab::Disk(0));
+            }
+            OverviewCardKind::NetworkTraffic => {
+                ui.label(RichText::new("Network").size(12.0).strong().color(palette.net_recv));
+                if let Some(s) = &app.latest {
+                    let recv: f64 = s.network.iter().map(|n| n.recv_bps).sum();
+                    let send: f64 = s.network.iter().map(|n| n.send_bps).sum();
+                    ui.label(RichText::new(format!("↓ {}", format_net_rate(recv, app.config.telemetry.net_unit))).size(17.0).strong());
+                    ui.label(RichText::new(format!("↑ {}", format_net_rate(send, app.config.telemetry.net_unit))).size(12.5).color(palette.net_send));
+                }
+                nav = Some(ActiveTab::Network(0));
+            }
+            OverviewCardKind::MultiMetricTimeline => {
+                ui.label(RichText::new("Multi-Metric Timeline (CPU / RAM / GPU)").size(12.0).strong().color(palette.accent));
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
+                draw_sparkline(ui.painter(), r, &cpu_vals, 100.0, palette.cpu, palette.bg_elevated, palette.border, 0.16);
+                let overlay = ui.painter();
+                for (vals, col) in [(&mem_vals, palette.memory), (&gpu_vals, palette.gpu)] {
+                    if vals.len() >= 2 {
+                        let pts: Vec<Pos2> = vals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| {
+                                Pos2::new(
+                                    r.left() + (i as f32 / (vals.len() - 1) as f32) * r.width(),
+                                    r.bottom() - (v / 100.0).clamp(0.0, 1.0) as f32 * r.height(),
+                                )
+                            })
+                            .collect();
+                        overlay.add(egui::Shape::line(pts, egui::Stroke::new(1.2_f32, col)));
+                    }
+                }
+                nav = Some(ActiveTab::HistoryCompare);
+            }
+            OverviewCardKind::TopProcesses => {
+                ui.label(RichText::new("Top Processes").size(12.0).strong().color(palette.accent));
+                ui.add_space(4.0);
+                if let Some(s) = &app.latest {
+                    for p in s.top_processes.iter().take(5) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&p.name).size(11.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format_bytes(p.mem_bytes)).size(11.0).color(palette.text_secondary));
+                                ui.label(RichText::new(format!("{:.1}%", p.cpu_pct)).size(11.5).color(palette.cpu));
+                            });
+                        });
+                    }
+                }
+                nav = Some(ActiveTab::Processes);
+            }
+            OverviewCardKind::RecentSpikes => {
+                ui.label(RichText::new("Recent Spikes").size(12.0).strong().color(palette.warn));
+                ui.add_space(4.0);
+                if app.recent_spikes.is_empty() {
+                    ui.label(RichText::new("All metrics nominal").size(11.5).color(palette.text_secondary));
+                } else {
+                    for sp in app.recent_spikes.iter().take(4) {
+                        ui.label(RichText::new(format!("{} — {} {:.0}", format_time_hhmmss(sp.ts), sp.label, sp.value)).size(11.0));
+                    }
+                }
+                nav = Some(ActiveTab::HistoryCompare);
+            }
+            OverviewCardKind::HardwareSummary => {
+                ui.label(RichText::new("Hardware Inventory").size(12.0).strong());
+                ui.label(RichText::new(format!("CPU: {} ({}C / {}T)", app.inventory.cpu.name, app.inventory.cpu.cores, app.inventory.cpu.logical_processors)).size(11.5));
+                ui.label(RichText::new(format!("RAM: {} @ {} MT/s ({} of {} slots)", format_bytes(app.inventory.memory.total_bytes), app.inventory.memory.speed_mts, app.inventory.memory.slots_used, app.inventory.memory.slots_total)).size(11.5));
+                if let Some(g) = app.inventory.gpus.first() {
+                    ui.label(RichText::new(format!("GPU: {} ({})", g.name, format_bytes(g.vram_total_bytes))).size(11.5));
+                }
+                ui.label(RichText::new(format!("OS: {} {} (Build {})", app.inventory.os.caption, app.inventory.os.version, app.inventory.os.build)).size(11.5));
+            }
+        }
+    });
+
+    if !app.overview_edit_mode
+        && ui
+            .interact(resp.response.rect, ui.make_persistent_id(format!("ov_{:?}", kind)), Sense::click())
+            .clicked()
+    {
+        nav
+    } else {
+        None
+    }
+}

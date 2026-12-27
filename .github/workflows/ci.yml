@@ -1,0 +1,67 @@
+name: Windows CI
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'icons/**'
+      - 'msix/**'
+      - 'scripts/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - '.github/workflows/ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'icons/**'
+      - 'msix/**'
+      - 'scripts/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify-windows:
+    name: Windows Rust Test & Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Rust unit tests
+        shell: bash
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Check Rust binary compilation
+        shell: bash
+        run: cargo check --target x86_64-pc-windows-msvc
+
+      - name: Validate Node packaging scripts
+        shell: bash
+        run: |
+          node --check scripts/generate-icons.mjs
+          node --check scripts/build-msix.mjs
+          bash -n scripts/ci-build.sh

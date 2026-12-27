@@ -1,0 +1,9 @@
+# Placed at the repository root so Cargo discovers it automatically.
+# Statically links the MSVC C runtime so winperfwidget.exe runs on clean
+# Windows 10/11 machines (including Windows Sandbox & Microsoft Store) without
+# requiring the Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]

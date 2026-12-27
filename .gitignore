@@ -1,0 +1,22 @@
+# Build outputs
+/target/
+/release/
+/build-resources/
+
+# MSIX & local dev signing artifacts
+*.msix
+*.msixupload
+*.appx
+*.cer
+*.pfx
+*.log
+wack-report.xml
+
+# Local reference image (not part of open-source repo)
+ref.png
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
