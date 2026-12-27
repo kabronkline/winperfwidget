@@ -51,7 +51,7 @@ fn run_diag_telemetry(out_path: Option<&str>, use_nvml: bool) {
     let _ = writeln!(log, "{}", serde_json::to_string_pretty(inv).unwrap_or_default());
     std::thread::sleep(Duration::from_millis(350));
     for i in 1..=2 {
-        let s = collector.sample();
+        let s = collector.sample(true, |_| true);
         let _ = writeln!(log, "SAMPLE {}:", i);
         let _ = writeln!(
             log,

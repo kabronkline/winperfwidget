@@ -11,18 +11,20 @@ use crate::format::{format_net_compact, format_temp};
 use crate::model::{MonitorInfo, TelemetrySample};
 use crate::win32::dwm::taskbar_rect_for_monitor;
 use std::collections::VecDeque;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    ExtTextOutW, GetGlyphIndicesW, GetTextExtentExPointI, SelectObject, SetBkMode, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, ETO_CLIPPED, ETO_GLYPH_INDEX, FF_DONTCARE, FW_NORMAL,
+    FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
     TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    CreateWindowExW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, GW_HWNDPREV,
     HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -112,13 +114,32 @@ impl<'a> Canvas<'a> {
         let min_y = (y0 - 2.0).floor().max(0.0) as i32;
         let max_y = (y1 + 2.0).ceil().min(self.h as f32 - 1.0) as i32;
 
+        // Between the corners every pixel of a row has the same distance to the edge, so one pixel
+        // is blended and copied across. The canvas is blank here (this is the first shape drawn).
+        let half_border = border.map_or(0.0, |(_, bw)| bw * 0.5);
+        let span_ok = r >= half_border + 0.5;
+        let span_x0 = ((cx - hx - 0.5).ceil() as i32).max(min_x);
+        let span_x1 = ((cx + hx - 0.5).floor() as i32).min(max_x);
+
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
             let qy = (py - cy).abs() - hy;
-            for x in min_x..=max_x {
+            let mut x = min_x;
+            while x <= max_x {
+                if span_ok && x == span_x0 + 1 && x <= span_x1 {
+                    let row = (y * self.w) as usize;
+                    let (from, to) = ((row + span_x0 as usize) * 4, (row + span_x1 as usize + 1) * 4);
+                    let px = [self.px[from], self.px[from + 1], self.px[from + 2], self.px[from + 3]];
+                    for p in self.px[from + 4..to].chunks_exact_mut(4) {
+                        p.copy_from_slice(&px);
+                    }
+                    x = span_x1 + 1;
+                    continue;
+                }
                 let px = x as f32 + 0.5;
                 let qx = (px - cx).abs() - hx;
-                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+                let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
                 let fill_cov = (0.5 - d).clamp(0.0, 1.0);
                 if fill_cov > 0.0 {
                     self.blend_pixel(x, y, fill, fill_cov);
@@ -131,6 +152,7 @@ impl<'a> Canvas<'a> {
                         self.blend_pixel(x, y, bc, bc_cov);
                     }
                 }
+                x += 1;
             }
         }
     }
@@ -165,7 +187,7 @@ impl<'a> Canvas<'a> {
             let dy = (y as f32 + 0.5) - cy;
             for x in min_x..=max_x {
                 let dx = (x as f32 + 0.5) - cx;
-                let cov = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                let cov = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     self.blend_pixel(x, y, c, cov);
                 }
@@ -183,17 +205,23 @@ impl<'a> Canvas<'a> {
         let vy = y1 - y0;
         let len2 = vx * vx + vy * vy;
         let half = width * 0.5;
+        let reach2 = (half + 0.5) * (half + 0.5);
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
             for x in min_x..=max_x {
                 let px = x as f32 + 0.5;
-                let d = if len2 <= 0.0001 {
-                    (px - x0).hypot(py - y0)
+                let t = if len2 <= 0.0001 {
+                    0.0
                 } else {
-                    let t = (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0);
-                    (px - (x0 + t * vx)).hypot(py - (y0 + t * vy))
+                    (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0)
                 };
-                let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                let (dx, dy) = (px - (x0 + t * vx), py - (y0 + t * vy));
+                let d2 = dx * dx + dy * dy;
+                // Most of the bounding box is out of reach, so settle that before the square root.
+                if d2 >= reach2 {
+                    continue;
+                }
+                let cov = (half + 0.5 - d2.sqrt()).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     self.blend_pixel(x, y, c, cov);
                 }
@@ -278,7 +306,7 @@ impl<'a> Canvas<'a> {
             let dy = (y as f32 + 0.5) - cy;
             for x in min_x..=max_x {
                 let dx = (x as f32 + 0.5) - cx;
-                let dist = dx.hypot(dy);
+                let dist = (dx * dx + dy * dy).sqrt();
                 let ring_cov = (half + 0.5 - (dist - r).abs()).clamp(0.0, 1.0);
                 if ring_cov <= 0.0 {
                     continue;
@@ -340,6 +368,59 @@ unsafe fn make_font(px_height: i32, semibold: bool) -> HFONT {
         FF_DONTCARE.0 as u32,
         w!("Segoe UI"),
     )
+}
+
+/// Draws one left-aligned, vertically centred line, ending in an ellipsis when it does not fit.
+///
+/// Passing glyph indices keeps GDI away from its shaping engine. `DrawTextW` loads TextShaping.dll
+/// on first use, which costs ~320 KB of private memory and gives the same pixels for these strings.
+/// Only text the font has no glyphs for still goes that way, because it needs font fallback.
+unsafe fn draw_glyphs(dc: HDC, text: &str, mut rc: RECT) {
+    let to_glyphs = |s: &str| -> Vec<u16> {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut glyphs = vec![0u16; wide.len()];
+        GetGlyphIndicesW(
+            dc,
+            PCWSTR(wide.as_ptr()),
+            wide.len() as i32,
+            glyphs.as_mut_ptr(),
+            GGI_MARK_NONEXISTING_GLYPHS,
+        );
+        glyphs
+    };
+    let measure = |g: &[u16], max_w: i32| -> (usize, SIZE) {
+        let (mut fit, mut size) = (0i32, SIZE::default());
+        let _ = GetTextExtentExPointI(dc, g.as_ptr(), g.len() as i32, max_w, Some(&mut fit), None, &mut size);
+        (fit as usize, size)
+    };
+
+    let mut glyphs = to_glyphs(text);
+    if glyphs.contains(&0xFFFF) {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        DrawTextW(dc, &mut wide, &mut rc, format);
+        return;
+    }
+    let width = rc.right - rc.left;
+    let (fit, size) = measure(&glyphs, width);
+    if fit < glyphs.len() {
+        // Same rule as DT_END_ELLIPSIS: at least one character, then three dots, clipped to the box.
+        let dots = to_glyphs("...");
+        let (keep, _) = measure(&glyphs, (width - measure(&dots, i32::MAX).1.cx).max(0));
+        glyphs.truncate(keep.max(1));
+        glyphs.extend(dots);
+    }
+    let y = rc.top + (rc.bottom - rc.top - size.cy) / 2;
+    let _ = ExtTextOutW(
+        dc,
+        rc.left,
+        y,
+        ETO_GLYPH_INDEX | ETO_CLIPPED,
+        Some(&rc),
+        PCWSTR(glyphs.as_ptr()),
+        glyphs.len() as u32,
+        None,
+    );
 }
 
 unsafe fn alloc_dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, HGDIOBJ, *mut u8)> {
@@ -406,7 +487,8 @@ impl PillWindow {
                 mem_hist: VecDeque::with_capacity(24),
                 disk_hist: VecDeque::with_capacity(24),
                 hovered: false,
-                visible: true,
+                // Created hidden; the first set_visible(true) has to reach ShowWindow.
+                visible: false,
                 last_rect: (0, 0, 316, 36),
             };
             pill.ensure_dib(316, 36);
@@ -506,19 +588,7 @@ impl PillWindow {
         }
 
         let prev_font = SelectObject(self.text_dc, font);
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = RECT {
-            left: bx0,
-            top: by0,
-            right: bx1,
-            bottom: by1,
-        };
-        DrawTextW(
-            self.text_dc,
-            &mut wide,
-            &mut rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        draw_glyphs(self.text_dc, text, RECT { left: bx0, top: by0, right: bx1, bottom: by1 });
         SelectObject(self.text_dc, prev_font);
 
         // Composite white-on-black mask coverage onto premultiplied ARGB canvas.
@@ -676,8 +746,10 @@ impl PillWindow {
         }
     }
 
+    /// Raises the pill when the taskbar has moved above it. Re-asserting HWND_TOPMOST costs about
+    /// as much as drawing the pill, so it is only done when the z-order actually changed.
     pub fn keep_on_top(&self) {
-        if !self.visible {
+        if !self.visible || !self.taskbar_is_above() {
             return;
         }
         unsafe {
@@ -691,6 +763,33 @@ impl PillWindow {
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
         }
+    }
+
+    fn taskbar_is_above(&self) -> bool {
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut bar = HWND::default();
+            while let Ok(next) = unsafe { FindWindowExW(HWND::default(), bar, class, None) } {
+                bar = next;
+                if self.is_below(bar) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Walks up from `other`; not meeting the pill on the way means the pill is underneath.
+    fn is_below(&self, other: HWND) -> bool {
+        let mut h = other;
+        // Windows can be reordered during the walk, so it is bounded.
+        for _ in 0..500 {
+            match unsafe { GetWindow(h, GW_HWNDPREV) } {
+                Ok(above) if above == self.hwnd => return false,
+                Ok(above) if !above.0.is_null() => h = above,
+                _ => break,
+            }
+        }
+        true
     }
 
     pub fn current_rect(&self) -> (i32, i32, i32, i32) {

@@ -2,13 +2,14 @@ use crate::model::{BatteryStatus, SystemStateSample};
 use crate::telemetry::inventory::{reg_read_binary, reg_read_dword, reg_read_string};
 use std::cell::RefCell;
 use windows::core::{s, w, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_NOTIFY, KEY_SET_VALUE, REG_NOTIFY_CHANGE_LAST_SET, REG_SZ,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -142,15 +143,109 @@ fn read_theme_display_name(path: &str) -> String {
     })
 }
 
-pub fn query_system_state() -> SystemStateSample {
-    let is_fullscreen = unsafe {
+const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const DWM_KEY: &str = r"Software\Microsoft\Windows\DWM";
+const ACCENT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
+const THEMES_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes";
+
+/// Reports changes to one registry key.
+struct KeyWatch {
+    key: HKEY,
+    changed: HANDLE,
+    armed: bool,
+}
+
+impl KeyWatch {
+    fn open(path: &str) -> Option<Self> {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let changed = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+            let mut watch = Self { key: HKEY::default(), changed, armed: false };
+            RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), 0, KEY_NOTIFY, &mut watch.key)
+                .is_ok()
+                .then_some(watch)
+        }
+    }
+
+    /// `true` when the key may have changed since the last call, and on the first one.
+    fn take_change(&mut self) -> bool {
+        // Arming a watch that is still pending would leak a wait, so only a spent one is renewed.
+        if self.armed && unsafe { WaitForSingleObject(self.changed, 0) } != WAIT_OBJECT_0 {
+            return false;
+        }
+        self.armed = unsafe {
+            RegNotifyChangeKeyValue(self.key, false, REG_NOTIFY_CHANGE_LAST_SET, self.changed, true)
+        }
+        .is_ok();
+        true
+    }
+}
+
+impl Drop for KeyWatch {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.key.is_invalid() {
+                let _ = RegCloseKey(self.key);
+            }
+            let _ = CloseHandle(self.changed);
+        }
+    }
+}
+
+/// Theme values change a few times a day at most, so they are re-read only when one of the four
+/// registry keys behind them reports a change.
+pub struct SystemStateReader {
+    /// Empty when any of the keys cannot be watched; the values are then read every time.
+    watches: Vec<KeyWatch>,
+    theme: SystemStateSample,
+}
+
+// SAFETY: registry and event handles may be used from any thread; the reader has a single owner.
+unsafe impl Send for SystemStateReader {}
+
+impl SystemStateReader {
+    pub fn new() -> Self {
+        Self::watching(&[PERSONALIZE_KEY, DWM_KEY, ACCENT_KEY, THEMES_KEY])
+    }
+
+    fn watching(paths: &[&str]) -> Self {
+        let watches: Option<Vec<_>> = paths.iter().map(|p| KeyWatch::open(p)).collect();
+        Self { watches: watches.unwrap_or_default(), theme: SystemStateSample::default() }
+    }
+
+    /// Whether the theme values have to be read again. Renews every watch that has fired, before
+    /// the caller reads, so that a change that lands in between is not missed.
+    fn theme_changed(&mut self) -> bool {
+        let mut changed = self.watches.is_empty();
+        for watch in &mut self.watches {
+            changed |= watch.take_change();
+        }
+        changed
+    }
+
+    pub fn sample(&mut self) -> SystemStateSample {
+        if self.theme_changed() {
+            self.theme = query_theme_state();
+        }
+        SystemStateSample {
+            is_fullscreen: query_is_fullscreen(),
+            battery: query_battery_status(),
+            ..self.theme.clone()
+        }
+    }
+}
+
+fn query_is_fullscreen() -> bool {
+    unsafe {
         match SHQueryUserNotificationState() {
             Ok(state) => state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY,
             Err(_) => false,
         }
-    };
+    }
+}
 
-    let personalize = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+fn query_theme_state() -> SystemStateSample {
+    let personalize = PERSONALIZE_KEY;
     let sys_light = reg_read_dword(HKEY_CURRENT_USER, personalize, "SystemUsesLightTheme")
         .map(|v| v != 0)
         .unwrap_or(false);
@@ -164,7 +259,7 @@ pub fn query_system_state() -> SystemStateSample {
         .map(|v| v != 0)
         .unwrap_or(false);
 
-    let dwm_path = r"Software\Microsoft\Windows\DWM";
+    let dwm_path = DWM_KEY;
     let titlebar_color_prevalence = reg_read_dword(HKEY_CURRENT_USER, dwm_path, "ColorPrevalence")
         .map(|v| v != 0)
         .unwrap_or(false);
@@ -182,7 +277,7 @@ pub fn query_system_state() -> SystemStateSample {
     // index 2 (bytes 8..11) = Light1, index 3 (12..15) = Base, index 4 (16..19) = Dark1.
     let (accent_light_rgb, accent_dark_rgb) = match reg_read_binary(
         HKEY_CURRENT_USER,
-        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
+        ACCENT_KEY,
         "AccentPalette",
     ) {
         Some(b) if b.len() >= 20 => (
@@ -194,14 +289,13 @@ pub fn query_system_state() -> SystemStateSample {
 
     let theme_path = reg_read_string(
         HKEY_CURRENT_USER,
-        r"Software\Microsoft\Windows\CurrentVersion\Themes",
+        THEMES_KEY,
         "CurrentTheme",
     )
     .unwrap_or_default();
     let windows_theme_name = read_theme_display_name(&theme_path);
 
     SystemStateSample {
-        is_fullscreen,
         system_light_theme: sys_light,
         apps_light_theme: apps_light,
         enable_transparency,
@@ -211,7 +305,7 @@ pub fn query_system_state() -> SystemStateSample {
         accent_light_rgb,
         accent_dark_rgb,
         windows_theme_name,
-        battery: query_battery_status(),
+        ..Default::default()
     }
 }
 
@@ -259,6 +353,45 @@ pub fn set_launch_at_startup(enable: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Registry::{RegCreateKeyW, RegDeleteKeyW, REG_DWORD};
+
+    fn set_value(key: HKEY, name: PCWSTR, value: u32) {
+        let set = unsafe { RegSetValueExW(key, name, 0, REG_DWORD, Some(&value.to_le_bytes())) };
+        assert!(set.is_ok());
+    }
+
+    #[test]
+    fn test_theme_is_reread_only_after_a_watched_key_changes() {
+        let paths = [0, 1].map(|n| format!(r"Software\WinPerfWidgetTest-{}-{n}", std::process::id()));
+        let keys = paths.each_ref().map(|path| {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut key = HKEY::default();
+            assert!(unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), &mut key) }.is_ok());
+            key
+        });
+
+        let mut reader = SystemStateReader::watching(&[&paths[0], &paths[1]]);
+        assert!(reader.theme_changed(), "the first read must always happen");
+        assert!(!reader.theme_changed());
+        // Each key keeps reporting, also after the other one has fired.
+        for (round, &key) in [&keys[0], &keys[0], &keys[1], &keys[0], &keys[1]].iter().enumerate() {
+            set_value(*key, w!("Value"), round as u32);
+            assert!(reader.theme_changed(), "missed change {round}");
+            assert!(!reader.theme_changed(), "change {round} was reported twice");
+        }
+
+        let mut unwatched = SystemStateReader::watching(&[&paths[0], r"Software\WinPerfWidgetTest-none"]);
+        assert!(unwatched.watches.is_empty());
+        assert!(unwatched.theme_changed() && unwatched.theme_changed(), "must fall back to reading");
+
+        for (path, key) in paths.iter().zip(keys) {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = RegCloseKey(key);
+                assert!(RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr())).is_ok());
+            }
+        }
+    }
 
     #[test]
     fn test_msix_detection_does_not_panic() {

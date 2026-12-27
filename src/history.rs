@@ -4,17 +4,19 @@ use crate::model::{
     HistoryPoint, HistoryQueryResult, HistoryRange, SpikeEvent, SpikeSeverity, TelemetrySample,
 };
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const RAW_CAP: usize = 3_600; // 1h @ 1s on disk
-const RAW_MEM_CAP: usize = 120; // 2m @ 1s resident in daemon RAM (~48 KB max); 1h on disk
-const MEDIUM_CAP: usize = 8_640; // 24h @ 10s on disk
-const LONG_CAP: usize = 10_080; // 7d @ 60s on disk
+const RAW_WINDOW_MS: u64 = 60 * 60_000; // 1h @ 1s on disk
+const MEDIUM_WINDOW_MS: u64 = 24 * 60 * 60_000; // 24h @ 10s on disk
+const LONG_WINDOW_DAYS: u64 = 7; // 7d @ 60s on disk
+/// Most points a query returns. Charts are about this many pixels wide, and every merged point
+/// keeps the minimum and maximum of the rows behind it.
+const MAX_QUERY_POINTS: u64 = 1_200;
 const SPIKE_CAP: usize = 500;
 const SPIKE_MEM_CAP: usize = 64;
-const SPIKE_COOLDOWN_MS: u64 = 30_000;
+pub const SPIKE_COOLDOWN_MS: u64 = 30_000;
 
 struct BucketAgg {
     bucket_start_ms: u64,
@@ -57,15 +59,23 @@ struct BucketAgg {
     gpu_vdec_sum: f64,
     gpu_venc_sum: f64,
     gpu_comp_sum: f64,
-    disk_active: HashMap<u32, f64>,
-    disk_read: HashMap<u32, f64>,
-    disk_write: HashMap<u32, f64>,
-    disk_iops: HashMap<u32, f64>,
-    disk_resp: HashMap<u32, f64>,
+    disk_active: Vec<(u32, f64)>,
+    disk_read: Vec<(u32, f64)>,
+    disk_write: Vec<(u32, f64)>,
+    disk_iops: Vec<(u32, f64)>,
+    disk_resp: Vec<(u32, f64)>,
     net_recv_sum: f64,
     net_send_sum: f64,
     net_pkts_sum: f64,
-    net_adapters: HashMap<String, (f64, f64)>,
+    net_adapters: Vec<(String, f64, f64)>,
+}
+
+/// Adds to the entry for `key`. A PC has a handful of disks, so a linear scan beats hashing.
+fn add(sums: &mut Vec<(u32, f64)>, key: u32, v: f64) {
+    match sums.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, sum)) => *sum += v,
+        None => sums.push((key, v)),
+    }
 }
 
 impl BucketAgg {
@@ -111,15 +121,15 @@ impl BucketAgg {
             gpu_vdec_sum: 0.0,
             gpu_venc_sum: 0.0,
             gpu_comp_sum: 0.0,
-            disk_active: HashMap::new(),
-            disk_read: HashMap::new(),
-            disk_write: HashMap::new(),
-            disk_iops: HashMap::new(),
-            disk_resp: HashMap::new(),
+            disk_active: Vec::new(),
+            disk_read: Vec::new(),
+            disk_write: Vec::new(),
+            disk_iops: Vec::new(),
+            disk_resp: Vec::new(),
             net_recv_sum: 0.0,
             net_send_sum: 0.0,
             net_pkts_sum: 0.0,
-            net_adapters: HashMap::new(),
+            net_adapters: Vec::new(),
         }
     }
 
@@ -187,27 +197,31 @@ impl BucketAgg {
         self.gpu_comp_sum += p.gpu_compute_pct as f64;
 
         for &(idx, v) in &p.disk_active_pct {
-            *self.disk_active.entry(idx).or_insert(0.0) += v as f64;
+            add(&mut self.disk_active, idx, v as f64);
         }
         for &(idx, v) in &p.disk_read_bps {
-            *self.disk_read.entry(idx).or_insert(0.0) += v;
+            add(&mut self.disk_read, idx, v);
         }
         for &(idx, v) in &p.disk_write_bps {
-            *self.disk_write.entry(idx).or_insert(0.0) += v;
+            add(&mut self.disk_write, idx, v);
         }
         for &(idx, v) in &p.disk_iops {
-            *self.disk_iops.entry(idx).or_insert(0.0) += v;
+            add(&mut self.disk_iops, idx, v);
         }
         for &(idx, v) in &p.disk_resp_ms {
-            *self.disk_resp.entry(idx).or_insert(0.0) += v as f64;
+            add(&mut self.disk_resp, idx, v as f64);
         }
         self.net_recv_sum += p.net_recv_bps;
         self.net_send_sum += p.net_send_bps;
         self.net_pkts_sum += p.net_packets_ps;
         for (id, r, s) in &p.net_adapters {
-            let e = self.net_adapters.entry(id.clone()).or_insert((0.0, 0.0));
-            e.0 += r;
-            e.1 += s;
+            match self.net_adapters.iter_mut().find(|(k, _, _)| k == id) {
+                Some(e) => {
+                    e.1 += r;
+                    e.2 += s;
+                }
+                None => self.net_adapters.push((id.clone(), *r, *s)),
+            }
         }
     }
 
@@ -237,7 +251,7 @@ impl BucketAgg {
         let mut net_adapters: Vec<(String, f64, f64)> = self
             .net_adapters
             .into_iter()
-            .map(|(id, (r, s))| (id, r / c, s / c))
+            .map(|(id, r, s)| (id, r / c, s / c))
             .collect();
         net_adapters.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -318,16 +332,18 @@ impl BucketAgg {
 
 pub struct HistoryStore {
     dir: PathBuf,
-    /// Only the most recent 15m of raw points live in daemon RAM; older raw (up to 1h),
-    /// medium (24h), and long (7d) tiers live on disk and load lazily only when queried.
-    raw: VecDeque<HistoryPoint>,
+    /// No points are kept in RAM. Queries seek to the rows they need, and the newest ones are
+    /// still in the Windows file cache, so even the 1m view reads in well under a millisecond.
+    raw_tier: Tier,
+    medium_tier: Tier,
+    long_tier: Tier,
     spikes: VecDeque<SpikeEvent>,
     cur_medium: Option<BucketAgg>,
     cur_long: Option<BucketAgg>,
     last_spike_ts: HashMap<String, u64>,
     next_spike_id: u64,
-    ticks_since_raw_compact: u32,
     json_scratch: Vec<u8>,
+    last_ts: Option<u64>,
 }
 
 impl HistoryStore {
@@ -337,20 +353,10 @@ impl HistoryStore {
         let cutoff = crate::model::now_unix_ms()
             .saturating_sub((retention_days.max(1) as u64) * 24 * 60 * 60 * 1000);
 
-        // Compact disk files on startup and keep only the bounded tail in daemon RAM.
-        let mut raw_all = load_jsonl::<HistoryPoint>(&dir.join("raw_checkpoint.jsonl"), RAW_CAP, cutoff);
-        let _ = rewrite_jsonl(&dir.join("raw_checkpoint.jsonl"), &raw_all);
-        while raw_all.len() > RAW_MEM_CAP {
-            raw_all.pop_front();
-        }
-
-        let medium_all = load_jsonl::<HistoryPoint>(&dir.join("medium.jsonl"), MEDIUM_CAP, cutoff);
-        let _ = rewrite_jsonl(&dir.join("medium.jsonl"), &medium_all);
-        drop(medium_all);
-
-        let long_all = load_jsonl::<HistoryPoint>(&dir.join("long.jsonl"), LONG_CAP, cutoff);
-        let _ = rewrite_jsonl(&dir.join("long.jsonl"), &long_all);
-        drop(long_all);
+        let raw_tier = Tier::open(&dir, "raw_checkpoint", RAW_WINDOW_MS);
+        let medium_tier = Tier::open(&dir, "medium", MEDIUM_WINDOW_MS);
+        let long_days = LONG_WINDOW_DAYS.min(retention_days.max(1) as u64);
+        let long_tier = Tier::open(&dir, "long", long_days * 24 * 60 * 60_000);
 
         let mut spikes_all = load_jsonl::<SpikeEvent>(&dir.join("spikes.jsonl"), SPIKE_CAP, cutoff);
         let next_spike_id = spikes_all.iter().map(|s| s.id).max().unwrap_or(0) + 1;
@@ -358,90 +364,47 @@ impl HistoryStore {
         while spikes_all.len() > SPIKE_MEM_CAP {
             spikes_all.pop_front();
         }
+        // Popping leaves the full-size ring buffer allocated.
+        spikes_all.shrink_to_fit();
 
         Self {
             dir,
-            raw: raw_all,
+            raw_tier,
+            medium_tier,
+            long_tier,
             spikes: spikes_all,
             cur_medium: None,
             cur_long: None,
             last_spike_ts: HashMap::new(),
             next_spike_id,
-            ticks_since_raw_compact: 0,
-            json_scratch: Vec::with_capacity(512),
+            json_scratch: Vec::with_capacity(2_048),
+            last_ts: None,
         }
     }
 
     pub fn push(&mut self, sample: &TelemetrySample, alerts: &AlertsConfig) {
         let pt = HistoryPoint::from_sample(sample);
-        self.raw.push_back(pt.clone());
-        while self.raw.len() > RAW_MEM_CAP {
-            self.raw.pop_front();
-        }
-        append_jsonl_buf(&self.dir.join("raw_checkpoint.jsonl"), &pt, &mut self.json_scratch);
+        self.raw_tier.append(&pt, &mut self.json_scratch);
 
-        // 10s medium bucket (flushed directly to disk)
-        let m_start = (pt.ts / 10_000) * 10_000;
-        let flush_med = match &self.cur_medium {
-            Some(b) => b.bucket_start_ms != m_start,
-            None => false,
-        };
-        if flush_med {
-            if let Some(done) = self.cur_medium.take() {
-                let agg_pt = done.finalize();
-                append_jsonl_buf(&self.dir.join("medium.jsonl"), &agg_pt, &mut self.json_scratch);
-            }
-        }
-        self.cur_medium
-            .get_or_insert_with(|| BucketAgg::new(m_start))
-            .push(&pt);
+        // 10s and 60s buckets go straight to disk when they close
+        roll(&mut self.cur_medium, &mut self.medium_tier, &pt, 10_000, &mut self.json_scratch);
+        roll(&mut self.cur_long, &mut self.long_tier, &pt, 60_000, &mut self.json_scratch);
 
-        // 60s long bucket (flushed directly to disk)
-        let l_start = (pt.ts / 60_000) * 60_000;
-        let flush_long = match &self.cur_long {
-            Some(b) => b.bucket_start_ms != l_start,
-            None => false,
-        };
-        if flush_long {
-            if let Some(done) = self.cur_long.take() {
-                let agg_pt = done.finalize();
-                append_jsonl_buf(&self.dir.join("long.jsonl"), &agg_pt, &mut self.json_scratch);
-            }
-        }
-        self.cur_long
-            .get_or_insert_with(|| BucketAgg::new(l_start))
-            .push(&pt);
+        self.last_ts = Some(pt.ts);
 
-        // Spike detection
         self.detect_spikes(sample, alerts);
-
-        // Periodically compact raw_checkpoint.jsonl to stay capped at 1h (RAW_CAP)
-        self.ticks_since_raw_compact += 1;
-        if self.ticks_since_raw_compact >= 300 {
-            self.ticks_since_raw_compact = 0;
-            self.save_raw_checkpoint();
-        }
-    }
-
-    pub fn save_raw_checkpoint(&self) {
-        let path = self.dir.join("raw_checkpoint.jsonl");
-        let existing = load_jsonl::<HistoryPoint>(&path, RAW_CAP, 0);
-        if existing.is_empty() && !self.raw.is_empty() {
-            let _ = rewrite_jsonl(&path, &self.raw);
-        } else if !existing.is_empty() {
-            let _ = rewrite_jsonl(&path, &existing);
-        }
     }
 
     pub fn clear(&mut self) {
-        self.raw.clear();
+        self.last_ts = None;
         self.spikes.clear();
         self.cur_medium = None;
         self.cur_long = None;
         self.last_spike_ts.clear();
-        for name in ["raw_checkpoint.jsonl", "medium.jsonl", "long.jsonl", "spikes.jsonl"] {
-            let _ = fs::remove_file(self.dir.join(name));
+        for tier in [&mut self.raw_tier, &mut self.medium_tier, &mut self.long_tier] {
+            tier.clear();
         }
+        let _ = fs::remove_file(self.dir.join("spikes.jsonl"));
     }
 
     fn detect_spikes(&mut self, sample: &TelemetrySample, alerts: &AlertsConfig) {
@@ -549,67 +512,43 @@ impl HistoryStore {
         }
     }
 
-    pub fn query(
+    /// Rows for a chart, merged down to at most `MAX_QUERY_POINTS`.
+    pub fn query(&self, range: HistoryRange, from_ts: Option<u64>, to_ts: Option<u64>) -> HistoryQueryResult {
+        self.collect(range, from_ts, to_ts, MAX_QUERY_POINTS)
+    }
+
+    fn collect(
         &self,
         range: HistoryRange,
         from_ts: Option<u64>,
         to_ts: Option<u64>,
+        max_points: u64,
     ) -> HistoryQueryResult {
-        let now = self.raw.back().map(|p| p.ts).unwrap_or_else(crate::model::now_unix_ms);
+        let now = self.last_ts.unwrap_or_else(crate::model::now_unix_ms);
         let to = to_ts.unwrap_or(now);
         let from = from_ts.unwrap_or_else(|| to.saturating_sub(range.duration_ms()));
         let span = to.saturating_sub(from);
 
-        let oldest_mem_ts = self.raw.front().map(|p| p.ts).unwrap_or(u64::MAX);
-        let (tier, source): (&str, Vec<HistoryPoint>) = if span <= 65 * 60_000 {
-            if from >= oldest_mem_ts {
-                ("raw", self.raw.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect())
-            } else {
-                let disk = load_jsonl::<HistoryPoint>(&self.dir.join("raw_checkpoint.jsonl"), RAW_CAP, from);
-                ("raw", disk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect())
-            }
-        } else if span <= 25 * 60 * 60_000 {
-            let disk = load_jsonl::<HistoryPoint>(&self.dir.join("medium.jsonl"), MEDIUM_CAP, from);
-            let mut pts: Vec<HistoryPoint> = disk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
-            if pts.len() < 3 {
-                let rdisk = load_jsonl::<HistoryPoint>(&self.dir.join("raw_checkpoint.jsonl"), RAW_CAP, from);
-                pts = rdisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
-            }
-            ("medium", pts)
+        let mut c = Collector::new(from, to, max_points);
+        let tier = if span <= 65 * 60_000 {
+            self.raw_tier.read_range(from, to, |p| c.push(p));
+            "raw"
         } else {
-            let ldisk = load_jsonl::<HistoryPoint>(&self.dir.join("long.jsonl"), LONG_CAP, from);
-            let mut pts: Vec<HistoryPoint> = ldisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
-            if pts.len() < 3 {
-                let mdisk = load_jsonl::<HistoryPoint>(&self.dir.join("medium.jsonl"), MEDIUM_CAP, from);
-                pts = mdisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
+            let (name, tiers): (_, &[&Tier]) = if span <= 25 * 60 * 60_000 {
+                ("medium", &[&self.medium_tier, &self.raw_tier])
+            } else {
+                ("long", &[&self.long_tier, &self.medium_tier, &self.raw_tier])
+            };
+            for t in tiers {
+                c = Collector::new(from, to, max_points);
+                t.read_range(from, to, |p| c.push(p));
+                if c.rows >= 3 {
+                    break;
+                }
             }
-            if pts.len() < 3 {
-                let rdisk = load_jsonl::<HistoryPoint>(&self.dir.join("raw_checkpoint.jsonl"), RAW_CAP, from);
-                pts = rdisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
-            }
-            ("long", pts)
+            name
         };
-
-        let cpu_vals: Vec<f64> = source.iter().map(|p| p.cpu_pct as f64).collect();
-        let mem_vals: Vec<f64> = source.iter().map(|p| p.mem_pct as f64).collect();
-        let gpu_vals: Vec<f64> = source.iter().map(|p| p.gpu_pct as f64).collect();
-        let temp_vals: Vec<f64> = source
-            .iter()
-            .filter_map(|p| p.gpu_temp_c.map(|t| t as f64))
-            .collect();
-        let recv_vals: Vec<f64> = source.iter().map(|p| p.net_recv_bps).collect();
-        let send_vals: Vec<f64> = source.iter().map(|p| p.net_send_bps).collect();
-
-        let mut disk_series: HashMap<u32, Vec<f64>> = HashMap::new();
-        for p in &source {
-            for &(idx, v) in &p.disk_active_pct {
-                disk_series.entry(idx).or_default().push(v as f64);
-            }
-        }
-        let mut disk_stats: Vec<_> = disk_series
-            .into_iter()
-            .map(|(idx, vals)| (idx, compute_stats(&vals)))
-            .collect();
+        let mut disk_stats: Vec<_> = c.disks.iter().map(|(idx, vals)| (*idx, compute_stats(vals))).collect();
         disk_stats.sort_by_key(|(idx, _)| *idx);
 
         let oldest_spike_ts = self.spikes.front().map(|s| s.ts).unwrap_or(u64::MAX);
@@ -631,14 +570,14 @@ impl HistoryStore {
             tier: tier.to_string(),
             from_ts: from,
             to_ts: to,
-            points: source,
             spikes,
-            cpu_stats: compute_stats(&cpu_vals),
-            mem_stats: compute_stats(&mem_vals),
-            gpu_stats: compute_stats(&gpu_vals),
-            gpu_temp_stats: compute_stats(&temp_vals),
-            net_recv_stats: compute_stats(&recv_vals),
-            net_send_stats: compute_stats(&send_vals),
+            cpu_stats: compute_stats(&c.cpu),
+            mem_stats: compute_stats(&c.mem),
+            gpu_stats: compute_stats(&c.gpu),
+            gpu_temp_stats: compute_stats(&c.temp),
+            net_recv_stats: compute_stats(&c.recv),
+            net_send_stats: compute_stats(&c.send),
+            points: c.finish(),
             disk_stats,
         }
     }
@@ -648,7 +587,8 @@ impl HistoryStore {
     }
 
     pub fn export_csv(&self, range: HistoryRange, from_ts: Option<u64>, to_ts: Option<u64>) -> String {
-        let q = self.query(range, from_ts, to_ts);
+        // Exports keep every stored row.
+        let q = self.collect(range, from_ts, to_ts, u64::MAX);
         let mut out = String::with_capacity(q.points.len() * 120 + 200);
         out.push_str(
             "timestamp_iso,ts_ms,cpu_pct,cpu_kernel_pct,cpu_ghz,cpu_power_w,mem_pct,mem_used_bytes,gpu_pct,gpu_temp_c,gpu_power_w,gpu_fan_rpm,gpu_vram_bytes,net_recv_bps,net_send_bps\n",
@@ -677,17 +617,196 @@ impl HistoryStore {
     }
 
     pub fn export_json(&self, range: HistoryRange, from_ts: Option<u64>, to_ts: Option<u64>) -> String {
-        let q = self.query(range, from_ts, to_ts);
+        // Exports keep every stored row.
+        let q = self.collect(range, from_ts, to_ts, u64::MAX);
         serde_json::to_string_pretty(&q).unwrap_or_else(|_| "{}".to_string())
     }
 }
 
-fn append_jsonl_buf<T: serde::Serialize>(path: &Path, item: &T, scratch: &mut Vec<u8>) {
-    scratch.clear();
-    if serde_json::to_writer(&mut *scratch, item).is_ok() {
+/// Closes `slot` into `tier` when `p` starts a new bucket, then adds `p` to the open one.
+fn roll(slot: &mut Option<BucketAgg>, tier: &mut Tier, p: &HistoryPoint, width_ms: u64, scratch: &mut Vec<u8>) {
+    let start = (p.ts / width_ms) * width_ms;
+    if slot.as_ref().is_some_and(|b| b.bucket_start_ms != start) {
+        if let Some(done) = slot.take() {
+            tier.append(&done.finalize(), scratch);
+        }
+    }
+    slot.get_or_insert_with(|| BucketAgg::new(start)).push(p);
+}
+
+/// Gathers query rows: statistics over every row, points merged down to about `max_points`.
+struct Collector {
+    bucket_ms: u64,
+    open: Option<BucketAgg>,
+    points: Vec<HistoryPoint>,
+    rows: usize,
+    cpu: Vec<f64>,
+    mem: Vec<f64>,
+    gpu: Vec<f64>,
+    temp: Vec<f64>,
+    recv: Vec<f64>,
+    send: Vec<f64>,
+    disks: Vec<(u32, Vec<f64>)>,
+}
+
+impl Collector {
+    fn new(from: u64, to: u64, max_points: u64) -> Self {
+        Self {
+            bucket_ms: to.saturating_sub(from) / max_points,
+            open: None,
+            points: Vec::new(),
+            rows: 0,
+            cpu: Vec::new(),
+            mem: Vec::new(),
+            gpu: Vec::new(),
+            temp: Vec::new(),
+            recv: Vec::new(),
+            send: Vec::new(),
+            disks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, p: HistoryPoint) {
+        self.rows += 1;
+        self.cpu.push(p.cpu_pct as f64);
+        self.mem.push(p.mem_pct as f64);
+        self.gpu.push(p.gpu_pct as f64);
+        self.temp.extend(p.gpu_temp_c.map(|t| t as f64));
+        self.recv.push(p.net_recv_bps);
+        self.send.push(p.net_send_bps);
+        for &(idx, v) in &p.disk_active_pct {
+            match self.disks.iter_mut().find(|(k, _)| *k == idx) {
+                Some((_, vals)) => vals.push(v as f64),
+                None => self.disks.push((idx, vec![v as f64])),
+            }
+        }
+        // Rows already as sparse as the target resolution pass through untouched.
+        if self.bucket_ms <= 1_000 {
+            self.points.push(p);
+            return;
+        }
+        let start = (p.ts / self.bucket_ms) * self.bucket_ms;
+        if self.open.as_ref().is_some_and(|b| b.bucket_start_ms != start) {
+            self.points.extend(self.open.take().map(BucketAgg::finalize));
+        }
+        self.open.get_or_insert_with(|| BucketAgg::new(start)).push(&p);
+    }
+
+    fn finish(mut self) -> Vec<HistoryPoint> {
+        self.points.extend(self.open.take().map(BucketAgg::finalize));
+        self.points
+    }
+}
+
+/// One append-only JSONL tier: the segment being written plus the one before it.
+///
+/// Rotating by rename keeps at least one full window on disk, and never more than two, without
+/// parsing or rewriting a single row.
+struct Tier {
+    cur: PathBuf,
+    prev: PathBuf,
+    file: Option<File>,
+    /// Timestamp of the first row in `cur`; 0 while it is empty.
+    first_ts: u64,
+    window_ms: u64,
+}
+
+impl Tier {
+    fn open(dir: &Path, name: &str, window_ms: u64) -> Self {
+        let cur = dir.join(format!("{name}.jsonl"));
+        let first_ts = File::open(&cur).ok().and_then(|f| next_row_ts(&mut BufReader::new(f))).unwrap_or(0);
+        Self { prev: dir.join(format!("{name}.prev.jsonl")), cur, file: None, first_ts, window_ms }
+    }
+
+    fn append(&mut self, p: &HistoryPoint, scratch: &mut Vec<u8>) {
+        scratch.clear();
+        if serde_json::to_writer(&mut *scratch, p).is_err() {
+            return;
+        }
         scratch.push(b'\n');
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = f.write_all(scratch);
+        // The difference counts both ways, so a clock that was set back cannot stop the rotation.
+        if self.first_ts != 0 && p.ts.abs_diff(self.first_ts) >= self.window_ms {
+            self.file = None;
+            let _ = fs::rename(&self.cur, &self.prev);
+            self.first_ts = 0;
+        }
+        if self.file.is_none() {
+            self.file = OpenOptions::new().create(true).append(true).open(&self.cur).ok();
+        }
+        if let Some(f) = &mut self.file {
+            if f.write_all(scratch).is_err() {
+                self.file = None;
+            } else if self.first_ts == 0 {
+                self.first_ts = p.ts;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.file = None;
+        self.first_ts = 0;
+        let _ = fs::remove_file(&self.cur);
+        let _ = fs::remove_file(&self.prev);
+    }
+
+    fn read_range(&self, from: u64, to: u64, mut each: impl FnMut(HistoryPoint)) {
+        if self.first_ts == 0 || from < self.first_ts {
+            read_segment(&self.prev, from, to, &mut each);
+        }
+        read_segment(&self.cur, from, to, &mut each);
+    }
+}
+
+/// Timestamp of a row, without parsing the rest: `ts` is always the first key.
+fn row_ts(row: &[u8]) -> Option<u64> {
+    let digits = row.strip_prefix(b"{\"ts\":")?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+fn next_row_ts(r: &mut impl BufRead) -> Option<u64> {
+    let mut line = Vec::new();
+    while r.read_until(b'\n', &mut line).ok()? > 0 {
+        if let Some(ts) = row_ts(&line) {
+            return Some(ts);
+        }
+        line.clear();
+    }
+    None
+}
+
+fn read_segment(path: &Path, from: u64, to: u64, each: &mut impl FnMut(HistoryPoint)) {
+    let Ok(f) = File::open(path) else { return };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut r = BufReader::with_capacity(32 * 1024, f);
+    let mut line = Vec::with_capacity(2_048);
+
+    // Rows are in time order, so bisect to just before `from` instead of parsing up to it.
+    let (mut lo, mut hi) = (0u64, len);
+    while hi - lo > 64 * 1024 {
+        let mid = lo + (hi - lo) / 2;
+        line.clear();
+        let landed = r.seek(SeekFrom::Start(mid)).is_ok() && r.read_until(b'\n', &mut line).is_ok();
+        match landed.then(|| next_row_ts(&mut r)).flatten() {
+            Some(ts) if ts < from => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    if r.seek(SeekFrom::Start(lo)).is_err() {
+        return;
+    }
+    if lo > 0 {
+        let _ = r.read_until(b'\n', &mut line);
+    }
+    loop {
+        line.clear();
+        if !matches!(r.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            return;
+        }
+        if row_ts(&line).is_some_and(|ts| ts >= from && ts <= to) {
+            if let Ok(p) = serde_json::from_slice(&line) {
+                each(p);
+            }
         }
     }
 }
@@ -717,11 +836,6 @@ fn rewrite_jsonl<T: serde::Serialize>(path: &Path, items: &VecDeque<T>) -> std::
 
 trait HasTs {
     fn ts_ms(&self) -> u64;
-}
-impl HasTs for HistoryPoint {
-    fn ts_ms(&self) -> u64 {
-        self.ts
-    }
 }
 impl HasTs for SpikeEvent {
     fn ts_ms(&self) -> u64 {
@@ -818,8 +932,6 @@ mod tests {
                 let temp = if i == 10 { 89.0 } else { 42.0 };
                 store.push(&make_sample(base_ts + i * 1000, cpu, temp), &alerts);
             }
-            store.save_raw_checkpoint();
-
             let q1m = store.query(HistoryRange::M1, None, None);
             assert!(q1m.points.len() >= 59);
             assert_eq!(q1m.tier, "raw");
@@ -839,15 +951,76 @@ mod tests {
             assert!(json.contains("\"tier\""));
         }
 
-        // Reload from disk and verify persistence (raw tail capped at RAW_MEM_CAP, full 130 on disk!)
+        // Reload from disk and verify persistence
         let reloaded = HistoryStore::new(&dir, 7);
-        assert_eq!(reloaded.raw.len(), 130usize.min(RAW_MEM_CAP));
-        assert_eq!(
-            load_jsonl::<HistoryPoint>(&dir.join("history").join("raw_checkpoint.jsonl"), RAW_CAP, 0).len(),
-            130
-        );
-        assert!(!load_jsonl::<HistoryPoint>(&dir.join("history").join("medium.jsonl"), MEDIUM_CAP, 0).is_empty());
+        let mut on_disk = 0;
+        reloaded.raw_tier.read_range(0, u64::MAX, |_| on_disk += 1);
+        assert_eq!(on_disk, 130);
+        on_disk = 0;
+        reloaded.medium_tier.read_range(0, u64::MAX, |_| on_disk += 1);
+        assert!(on_disk > 0);
         assert!(!reloaded.spikes.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_rotates_and_range_reads_match_a_full_scan() {
+        let dir = std::env::temp_dir().join(format!("wpw_tier_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut scratch = Vec::new();
+        let mut t = Tier::open(&dir, "t", 1_000_000);
+        for i in 0..2_500u64 {
+            t.append(&HistoryPoint::from_sample(&make_sample(5_000_000 + i * 1_000, (i % 90) as f32, 40.0)), &mut scratch);
+        }
+        let read = |t: &Tier, a: u64, b: u64| {
+            let mut v = Vec::new();
+            t.read_range(a, b, |p| v.push(p.ts));
+            v
+        };
+        // Two rotations: the oldest 1000 rows are gone, and the previous window is complete.
+        let all = read(&t, 0, u64::MAX);
+        assert_eq!((all.len(), all[0], *all.last().unwrap()), (1_500, 6_000_000, 7_499_000));
+        for (a, b) in [(6_000_000, 6_000_500), (6_400_001, 6_900_000), (6_999_000, 7_001_000), (7_300_000, 9_000_000)] {
+            let want: Vec<u64> = all.iter().copied().filter(|&ts| ts >= a && ts <= b).collect();
+            assert_eq!(read(&t, a, b), want, "{a}..{b}");
+        }
+        // Reopening finds the same rows.
+        let mut t = Tier::open(&dir, "t", 1_000_000);
+        assert_eq!(read(&t, 0, u64::MAX), all);
+        // A clock that jumps back starts a new segment instead of growing the current one.
+        t.append(&HistoryPoint::from_sample(&make_sample(1_000_000, 10.0, 40.0)), &mut scratch);
+        assert_eq!((t.first_ts, read(&t, 0, 2_000_000)), (1_000_000, vec![1_000_000]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_queries_are_merged_but_keep_extremes_and_statistics() {
+        let mut c = Collector::new(0, 24 * 60 * 60_000, MAX_QUERY_POINTS);
+        for i in 0..8_640u64 {
+            c.push(HistoryPoint::from_sample(&make_sample(i * 10_000, if i == 4_321 { 100.0 } else { 10.0 }, 40.0)));
+        }
+        assert_eq!((c.rows, c.cpu.len()), (8_640, 8_640));
+        let pts = c.finish();
+        assert!(pts.len() as u64 <= MAX_QUERY_POINTS + 1, "{}", pts.len());
+        assert_eq!(pts.iter().map(|p| p.samples).sum::<u32>(), 8_640);
+        assert_eq!(pts.iter().fold(0.0f32, |m, p| m.max(p.cpu_max)), 100.0);
+    }
+
+    #[test]
+    fn charts_are_merged_but_exports_keep_every_row() {
+        let dir = std::env::temp_dir().join(format!("wpw_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = HistoryStore::new(&dir, 7);
+        let (t0, mut buf) = (1_700_000_000_000u64, Vec::new());
+        for i in 0..3_000u64 {
+            store.raw_tier.append(&HistoryPoint::from_sample(&make_sample(t0 + i * 1_000, 10.0, 40.0)), &mut buf);
+        }
+        let (from, to) = (Some(t0), Some(t0 + 3_600_000));
+        assert!(store.query(HistoryRange::H1, from, to).points.len() <= 1_201);
+        assert_eq!(store.export_csv(HistoryRange::H1, from, to).lines().count(), 3_001);
+        let json: HistoryQueryResult = serde_json::from_str(&store.export_json(HistoryRange::H1, from, to)).unwrap();
+        assert_eq!(json.points.len(), 3_000);
         let _ = fs::remove_dir_all(&dir);
     }
 }

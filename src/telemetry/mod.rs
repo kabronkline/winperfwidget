@@ -17,7 +17,8 @@ use network::NetworkTracker;
 use nvml::NvmlReader;
 use pdh::PdhCollector;
 use processes::ProcessTracker;
-use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use system_state::SystemStateReader;
+use windows::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 pub struct TelemetryCollector {
@@ -28,6 +29,7 @@ pub struct TelemetryCollector {
     net: NetworkTracker,
     procs: ProcessTracker,
     ext: ExternalSensorReader,
+    system: SystemStateReader,
     always_on_nvml: bool,
 }
 
@@ -56,6 +58,7 @@ impl TelemetryCollector {
             net,
             procs,
             ext,
+            system: SystemStateReader::new(),
             always_on_nvml,
         }
     }
@@ -78,7 +81,9 @@ impl TelemetryCollector {
         &self.inventory
     }
 
-    pub fn sample(&mut self) -> TelemetrySample {
+    /// `live` is true while a window is attached: every value is then refreshed at full rate.
+    /// Without a window, processes are only listed when `spike_due` says that one has to be named.
+    pub fn sample(&mut self, live: bool, spike_due: impl FnOnce(&TelemetrySample) -> bool) -> TelemetrySample {
         let ts = now_unix_ms();
         let pdh_snap = self.pdh.as_mut().map(|p| p.sample()).unwrap_or_default();
 
@@ -108,7 +113,7 @@ impl TelemetryCollector {
                 cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
                 ..Default::default()
             };
-            if GetPerformanceInfo(&mut pi, pi.cb).is_ok() {
+            if K32GetPerformanceInfo(&mut pi, pi.cb).as_bool() {
                 let page = pi.PageSize as u64;
                 memory.commit_used_bytes = (pi.CommitTotal as u64) * page;
                 memory.commit_limit_bytes = (pi.CommitLimit as u64) * page;
@@ -188,7 +193,7 @@ impl TelemetryCollector {
         let network = self.net.sample(&self.inventory.network);
 
         // GPU telemetry priority: D3DKMT (0 MB RAM) -> optional NVML overlay (if opted in) -> PDH fallback
-        let d3d_samples = self.d3dkmt.as_mut().map(|d| d.sample_all()).unwrap_or_default();
+        let d3d_samples = self.d3dkmt.as_mut().map(|d| d.sample_all(live)).unwrap_or_default();
         let nvml_samples = self.nvml.as_ref().map(|r| r.sample_all()).unwrap_or_default();
         let mut gpus = Vec::with_capacity(self.inventory.gpus.len());
         for g in &self.inventory.gpus {
@@ -261,20 +266,22 @@ impl TelemetryCollector {
             }
         }
 
-        let top_processes = self.procs.sample_if_due();
-        let system = system_state::query_system_state();
-
-        TelemetrySample {
+        let mut sample = TelemetrySample {
             ts,
             cpu,
             memory,
             disks,
             network,
             gpus,
-            top_processes,
-            system,
+            top_processes: Vec::new(),
+            system: self.system.sample(),
             ext_sensors,
             ext_sensor_source,
+        };
+        let spike = spike_due(&sample);
+        if live || spike {
+            sample.top_processes = self.procs.sample(spike);
         }
+        sample
     }
 }

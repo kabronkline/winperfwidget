@@ -170,7 +170,8 @@ impl eframe::App for FlyoutApp {
         );
         apply_theme(ctx, &self.config, &palette);
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // New data repaints through the pipe's waker. This only covers timeouts such as toasts.
+        ctx.request_repaint_after(Duration::from_millis(1_000));
 
         egui::CentralPanel::default()
             .frame(

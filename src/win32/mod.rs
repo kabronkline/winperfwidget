@@ -2,9 +2,12 @@ pub mod dwm;
 pub mod pill;
 pub mod tray;
 
-use crate::config::{app_data_dir, load_config_from, save_config_to, AppConfig, PillAnchor, PillClickAction};
+use crate::config::{
+    app_data_dir, load_config_from, save_config_to, AlertRule, AlertsConfig, AppConfig, PillAnchor,
+    PillClickAction,
+};
 use crate::format::format_temp;
-use crate::history::HistoryStore;
+use crate::history::{HistoryStore, SPIKE_COOLDOWN_MS};
 use crate::ipc::{send_reply, spawn_pipe_server, ClientMsg, IpcBroadcaster, ServerMsg};
 use crate::model::{now_unix_ms, HardwareInventory, HistoryRange, MonitorInfo, TelemetrySample};
 use crate::telemetry::system_state::set_launch_at_startup;
@@ -13,7 +16,9 @@ use dwm::enumerate_monitors;
 use pill::PillWindow;
 use std::cell::RefCell;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tray::{TrayIcon, WM_TRAY_ICON};
@@ -24,15 +29,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, KillTimer,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetCoalescableTimer, SetForegroundWindow,
+    SetTimer, KillTimer,
     TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP, WM_TIMER, WM_LBUTTONDOWN, WNDCLASSEXW,
 };
 
 const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
+/// Posted by the collector and pipe threads after they queue something for the UI thread.
+const WM_WAKE: u32 = WM_APP + 102;
 const TIMER_HOVER_OPEN: usize = 1;
 const TIMER_ZORDER: usize = 2;
 
@@ -52,11 +60,15 @@ struct DaemonState {
     inventory: HardwareInventory,
     monitors: Vec<MonitorInfo>,
     latest: Option<TelemetrySample>,
+    /// Timestamp of the sample the tray tooltip shows.
+    tip_ts: u64,
     history: HistoryStore,
     broadcaster: IpcBroadcaster,
     pill: PillWindow,
     tray: TrayIcon,
     paused: bool,
+    /// Read by the collector thread.
+    paused_shared: Arc<AtomicBool>,
     flyout_child: Option<Child>,
     dashboard_child: Option<Child>,
     last_flyout_closed_ms: u64,
@@ -67,8 +79,57 @@ struct DaemonState {
     quit_requested: bool,
 }
 
+static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn wake_ui() {
+    let h = WAKE_HWND.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// True when the history store is about to record a spike for this sample, so that it needs a current
+/// process list. Follows the store's rule of one spike per reading and cooldown.
+fn spike_due(last: &mut [u64; 32], a: &AlertsConfig, s: &TelemetrySample) -> bool {
+    let mut due = false;
+    let mut check = |slot: usize, r: &AlertRule, v: f32| {
+        let last = &mut last[slot.min(31)];
+        let over = r.enabled && v >= r.warning.min(r.critical);
+        if over && s.ts.saturating_sub(*last) >= SPIKE_COOLDOWN_MS {
+            *last = s.ts;
+            due = true;
+        }
+    };
+    check(0, &a.cpu_pct, s.cpu.total_pct);
+    check(1, &a.mem_pct, s.memory.used_pct);
+    if let Some(g) = s.gpus.first() {
+        check(2, &a.gpu_pct, g.util_pct);
+        if let Some(t) = g.temp_c {
+            check(3, &a.gpu_temp_c, t);
+        }
+    }
+    for (i, d) in s.disks.iter().enumerate() {
+        check(4 + i, &a.disk_pct, d.active_pct);
+    }
+    due
+}
+
 thread_local! {
     static STATE: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the daemon state. Skips it if the state is in use, which would mean Windows
+/// re-entered the window procedure; a panic there would end the process.
+fn with_state(f: impl FnOnce(&mut DaemonState)) {
+    STATE.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            if let Some(st) = state.as_mut() {
+                f(st);
+            }
+        }
+    });
 }
 
 fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
@@ -83,6 +144,30 @@ fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
 }
 
 impl DaemonState {
+    /// The shell reports mouse moves over the tray icon, so the text is only built when it can be seen.
+    fn refresh_tooltip(&mut self) {
+        let Some(sample) = &self.latest else { return };
+        if self.tip_ts == sample.ts {
+            return;
+        }
+        self.tip_ts = sample.ts;
+        let gpu_part = sample
+            .gpus
+            .first()
+            .map(|g| {
+                let temp = g
+                    .temp_c
+                    .map(|t| format!(" {}", format_temp(t, self.config.telemetry.temp_unit)))
+                    .unwrap_or_default();
+                format!(" | GPU {:.0}%{}", g.util_pct, temp)
+            })
+            .unwrap_or_default();
+        self.tray.update_tooltip(&format!(
+            "WinPerfWidget — CPU {:.0}% | RAM {:.0}%{}",
+            sample.cpu.total_pct, sample.memory.used_pct, gpu_part
+        ));
+    }
+
     fn reap_children(&mut self) {
         if let Some(ref mut ch) = self.flyout_child {
             if let Ok(Some(_)) = ch.try_wait() {
@@ -125,72 +210,30 @@ impl DaemonState {
         }
     }
 
-    fn show_context_menu(&mut self, hwnd: HWND) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FLYOUT as usize, w!("Open Flyout"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, w!("Open Full Dashboard"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CUSTOMIZE as usize, w!("Customize WinPerfWidget..."));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT as usize, w!("About & Privacy..."));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_LIGHT as usize, w!("Theme: Windows 11 Light"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_DARK as usize, w!("Theme: Windows 11 Dark"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_CYBER as usize, w!("Theme: Cyber Telemetry"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | if self.config.pill.enabled { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_PILL as usize,
-                w!("Show Taskbar Pill"),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | if self.paused { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_PAUSE as usize,
-                w!("Pause Telemetry"),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit WinPerfWidget"));
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.paused_shared.store(paused, Ordering::Relaxed);
+        self.broadcaster.broadcast(&ServerMsg::PausedChanged(paused));
+    }
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as u32 {
-                CMD_OPEN_FLYOUT => self.toggle_flyout(false),
-                CMD_OPEN_DASHBOARD => self.open_dashboard(None),
-                CMD_CUSTOMIZE => self.open_dashboard(Some("customize")),
-                CMD_ABOUT => self.open_dashboard(Some("about")),
-                CMD_TOGGLE_PILL => {
-                    self.config.pill.enabled = !self.config.pill.enabled;
-                    let _ = save_config_to(&app_data_dir(), &self.config);
-                    self.pill.set_visible(self.config.pill.enabled);
-                    self.broadcaster.broadcast(&ServerMsg::ConfigUpdated(Box::new(self.config.clone())));
-                }
-                CMD_PAUSE => {
-                    self.paused = !self.paused;
-                    self.broadcaster.broadcast(&ServerMsg::PausedChanged(self.paused));
-                }
-                CMD_PRESET_LIGHT => self.apply_quick_preset("win11-light"),
-                CMD_PRESET_DARK => self.apply_quick_preset("win11-dark"),
-                CMD_PRESET_CYBER => self.apply_quick_preset("cyber-telemetry"),
-                CMD_QUIT => {
-                    self.quit_requested = true;
-                }
-                _ => {}
+    fn run_menu_command(&mut self, cmd: u32) {
+        match cmd {
+            CMD_OPEN_FLYOUT => self.toggle_flyout(false),
+            CMD_OPEN_DASHBOARD => self.open_dashboard(None),
+            CMD_CUSTOMIZE => self.open_dashboard(Some("customize")),
+            CMD_ABOUT => self.open_dashboard(Some("about")),
+            CMD_TOGGLE_PILL => {
+                self.config.pill.enabled = !self.config.pill.enabled;
+                let _ = save_config_to(&app_data_dir(), &self.config);
+                self.pill.set_visible(self.config.pill.enabled);
+                self.broadcaster.broadcast(&ServerMsg::ConfigUpdated(Box::new(self.config.clone())));
             }
+            CMD_PAUSE => self.set_paused(!self.paused),
+            CMD_PRESET_LIGHT => self.apply_quick_preset("win11-light"),
+            CMD_PRESET_DARK => self.apply_quick_preset("win11-dark"),
+            CMD_PRESET_CYBER => self.apply_quick_preset("cyber-telemetry"),
+            CMD_QUIT => self.quit_requested = true,
+            _ => {}
         }
     }
 
@@ -203,6 +246,46 @@ impl DaemonState {
     }
 }
 
+/// Shows the right-click menu and runs what was picked.
+///
+/// `TrackPopupMenu` pumps messages until the menu closes, and the timer handler borrows `STATE`,
+/// so `STATE` must not be borrowed while the menu is open.
+fn show_context_menu(hwnd: HWND) {
+    let mut flags = None;
+    with_state(|st| flags = Some((st.config.pill.enabled, st.paused)));
+    let Some((pill_enabled, paused)) = flags else { return };
+    let cmd = unsafe { track_context_menu(hwnd, pill_enabled, paused) };
+    with_state(|st| st.run_menu_command(cmd));
+}
+
+unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u32 {
+    let Ok(menu) = CreatePopupMenu() else {
+        return 0;
+    };
+    let checked = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FLYOUT as usize, w!("Open Flyout"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, w!("Open Full Dashboard"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CUSTOMIZE as usize, w!("Customize WinPerfWidget..."));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT as usize, w!("About & Privacy..."));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_LIGHT as usize, w!("Theme: Windows 11 Light"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_DARK as usize, w!("Theme: Windows 11 Dark"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_CYBER as usize, w!("Theme: Cyber Telemetry"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, checked(pill_enabled), CMD_TOGGLE_PILL as usize, w!("Show Taskbar Pill"));
+    let _ = AppendMenuW(menu, checked(paused), CMD_PAUSE as usize, w!("Pause Telemetry"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit WinPerfWidget"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let flags = TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD;
+    let cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, hwnd, None);
+    let _ = DestroyMenu(menu);
+    cmd.0 as u32
+}
+
 unsafe extern "system" fn pill_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -212,34 +295,32 @@ unsafe extern "system" fn pill_wndproc(
     match msg {
         WM_MOUSEMOVE => {
             let mut should_arm_timer = None;
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.dragging {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let dx = pt.x - st.drag_start_cursor.0;
-                        let dy = pt.y - st.drag_start_cursor.1;
-                        if dx.abs() > 3 || dy.abs() > 3 {
-                            st.did_drag = true;
-                        }
-                        st.config.pill.floating_x = st.drag_start_pill.0 + dx;
-                        st.config.pill.floating_y = st.drag_start_pill.1 + dy;
-                        st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
-                        return;
+            with_state(|st| {
+                if st.dragging {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let dx = pt.x - st.drag_start_cursor.0;
+                    let dy = pt.y - st.drag_start_cursor.1;
+                    if dx.abs() > 3 || dy.abs() > 3 {
+                        st.did_drag = true;
                     }
-                    if !st.pill.hovered {
-                        st.pill.hovered = true;
-                        st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                        if st.config.pill.open_on_hover && !st.is_flyout_open() {
-                            should_arm_timer = Some(st.config.pill.hover_delay_ms.max(80));
-                        }
+                    st.config.pill.floating_x = st.drag_start_pill.0 + dx;
+                    st.config.pill.floating_y = st.drag_start_pill.1 + dy;
+                    st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
+                    return;
+                }
+                if !st.pill.hovered {
+                    st.pill.hovered = true;
+                    st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    if st.config.pill.open_on_hover && !st.is_flyout_open() {
+                        should_arm_timer = Some(st.config.pill.hover_delay_ms.max(80));
                     }
                 }
             });
@@ -250,105 +331,87 @@ unsafe extern "system" fn pill_wndproc(
         }
         WM_MOUSELEAVE_CODE => {
             let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.pill.hovered = false;
-                    st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
-                }
+            with_state(|st| {
+                st.pill.hovered = false;
+                st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
             });
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.config.pill.anchor == PillAnchor::Floating {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        st.dragging = true;
-                        st.did_drag = false;
-                        st.drag_start_cursor = (pt.x, pt.y);
-                        let r = st.pill.current_rect();
-                        st.drag_start_pill = (r.0, r.1);
-                    }
+            with_state(|st| {
+                if st.config.pill.anchor == PillAnchor::Floating {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    st.dragging = true;
+                    st.did_drag = false;
+                    st.drag_start_cursor = (pt.x, pt.y);
+                    let r = st.pill.current_rect();
+                    st.drag_start_pill = (r.0, r.1);
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.dragging {
-                        st.dragging = false;
-                        if st.did_drag {
-                            let _ = save_config_to(&app_data_dir(), &st.config);
-                            st.broadcaster
-                                .broadcast(&ServerMsg::ConfigUpdated(Box::new(st.config.clone())));
-                            return;
-                        }
+            with_state(|st| {
+                if st.dragging {
+                    st.dragging = false;
+                    if st.did_drag {
+                        let _ = save_config_to(&app_data_dir(), &st.config);
+                        st.broadcaster
+                            .broadcast(&ServerMsg::ConfigUpdated(Box::new(st.config.clone())));
+                        return;
                     }
-                    match st.config.pill.click_action {
-                        PillClickAction::ToggleFlyout => st.toggle_flyout(true),
-                        PillClickAction::OpenDashboard => st.open_dashboard(None),
-                    }
+                }
+                match st.config.pill.click_action {
+                    PillClickAction::ToggleFlyout => st.toggle_flyout(true),
+                    PillClickAction::OpenDashboard => st.open_dashboard(None),
                 }
             });
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.open_dashboard(None);
-                }
+            with_state(|st| {
+                st.open_dashboard(None);
             });
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.show_context_menu(hwnd);
-                }
-            });
+            show_context_menu(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_HOVER_OPEN {
                 let _ = KillTimer(hwnd, TIMER_HOVER_OPEN);
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        if st.pill.hovered && !st.is_flyout_open() {
-                            st.toggle_flyout(false);
-                        }
+                with_state(|st| {
+                    if st.pill.hovered && !st.is_flyout_open() {
+                        st.toggle_flyout(false);
                     }
                 });
             } else if wparam.0 == TIMER_ZORDER {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.reap_children();
-                        st.monitors = enumerate_monitors();
-                        let fs_hide = st.config.pill.auto_hide_fullscreen
-                            && st.latest.as_ref().map(|s| s.system.is_fullscreen).unwrap_or(false);
-                        st.pill.set_visible(st.config.pill.enabled && !fs_hide);
-                        st.pill.keep_on_top();
-                    }
+                with_state(|st| {
+                    st.reap_children();
+                    st.monitors = enumerate_monitors();
+                    let fs_hide = st.config.pill.auto_hide_fullscreen
+                        && st.latest.as_ref().map(|s| s.system.is_fullscreen).unwrap_or(false);
+                    st.pill.set_visible(st.config.pill.enabled && !fs_hide);
+                    st.pill.keep_on_top();
                 });
             }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_LBUTTONUP {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.toggle_flyout(false);
-                    }
+            if ev == WM_MOUSEMOVE {
+                with_state(|st| {
+                    st.refresh_tooltip();
+                });
+            } else if ev == WM_LBUTTONUP {
+                with_state(|st| {
+                    st.toggle_flyout(false);
                 });
             } else if ev == WM_RBUTTONUP {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.show_context_menu(hwnd);
-                    }
-                });
+                show_context_menu(hwnd);
             }
             LRESULT(0)
         }
@@ -366,7 +429,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     let monitors = enumerate_monitors();
     let history = HistoryStore::new(&data_dir, config.telemetry.retention_days);
     let broadcaster = IpcBroadcaster::default();
-    let ipc_rx = spawn_pipe_server(broadcaster.clone());
+    let ipc_rx = spawn_pipe_server(broadcaster.clone(), wake_ui);
 
     // Register Win32 class
     let class_name = w!("WinPerfWidgetPillClass");
@@ -384,6 +447,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     }
 
     let mut pill = PillWindow::new(class_name.as_ptr()).expect("Failed to create taskbar pill");
+    WAKE_HWND.store(pill.hwnd.0 as isize, Ordering::Release);
     let tray = TrayIcon::new(pill.hwnd);
 
     // Start telemetry collector on background thread so Win32 UI stays 100% instant
@@ -392,13 +456,16 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     let interval_shared = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
         config.telemetry.poll_interval_ms.max(250),
     ));
-    let paused_shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let paused_shared = Arc::new(AtomicBool::new(false));
     let nvml_shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
         config.telemetry.always_on_nvml,
     ));
     let interval_thr = interval_shared.clone();
     let paused_thr = paused_shared.clone();
     let nvml_thr = nvml_shared.clone();
+    let alerts_shared = Arc::new(Mutex::new(config.alerts.clone()));
+    let alerts_thr = alerts_shared.clone();
+    let clients_thr = broadcaster.clone();
     let init_nvml = config.telemetry.always_on_nvml;
 
     let _ = thread::Builder::new()
@@ -406,6 +473,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut collector = TelemetryCollector::new(init_nvml);
+            let mut spike_ts = [0u64; 32];
             let _ = inv_tx.send(collector.inventory().clone());
             // Prime PDH rate counters
             thread::sleep(Duration::from_millis(250));
@@ -413,10 +481,12 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                 let start = Instant::now();
                 collector.set_always_on_nvml(nvml_thr.load(std::sync::atomic::Ordering::Relaxed));
                 if !paused_thr.load(std::sync::atomic::Ordering::Relaxed) {
-                    let s = collector.sample();
+                    let live = clients_thr.client_count() > 0;
+                    let s = collector.sample(live, |s| spike_due(&mut spike_ts, &alerts_thr.lock().unwrap(), s));
                     if sample_tx.send(s).is_err() {
                         break;
                     }
+                    wake_ui();
                 }
                 let target_ms = interval_thr.load(std::sync::atomic::Ordering::Relaxed).max(250);
                 let elapsed = start.elapsed();
@@ -439,7 +509,8 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     pill.set_visible(config.pill.enabled);
 
     unsafe {
-        let _ = SetTimer(pill.hwnd, TIMER_ZORDER, 2000, None);
+        // Up to 1 s of slack lets Windows fold this into a wakeup that happens anyway.
+        let _ = SetCoalescableTimer(pill.hwnd, TIMER_ZORDER, 2000, None, 1000);
     }
 
     STATE.with(|cell| {
@@ -448,11 +519,13 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
             inventory,
             monitors,
             latest: None,
+            tip_ts: 0,
             history,
             broadcaster,
             pill,
             tray,
             paused: false,
+            paused_shared,
             flyout_child: None,
             dashboard_child: None,
             last_flyout_closed_ms: 0,
@@ -472,17 +545,17 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
         });
     }
 
-    // Main Win32 message + telemetry pump loop
+    // Main Win32 message + telemetry pump loop. Blocks until there is input, a timer, or a WM_WAKE.
     let mut msg = MSG::default();
     loop {
-        unsafe {
-            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+        // 0 is WM_QUIT and -1 an error; both end the loop through the normal shutdown path.
+        let mut should_quit = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 <= 0;
+        if !should_quit {
+            unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-
-        let mut should_quit = false;
 
         // Drain incoming telemetry samples
         while let Ok(sample) = sample_rx.try_recv() {
@@ -495,23 +568,9 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                     if st.pill.visible {
                         st.pill.render(&st.config, Some(&sample), &st.monitors);
                     }
-                    let gpu_part = sample
-                        .gpus
-                        .first()
-                        .map(|g| {
-                            let temp = g
-                                .temp_c
-                                .map(|t| format!(" {}", format_temp(t, st.config.telemetry.temp_unit)))
-                                .unwrap_or_default();
-                            format!(" | GPU {:.0}%{}", g.util_pct, temp)
-                        })
-                        .unwrap_or_default();
-                    let tip = format!(
-                        "WinPerfWidget — CPU {:.0}% | RAM {:.0}%{}",
-                        sample.cpu.total_pct, sample.memory.used_pct, gpu_part
-                    );
-                    st.tray.update_tooltip(&tip);
-                    st.broadcaster.broadcast(&ServerMsg::Sample(Box::new(sample.clone())));
+                    if st.broadcaster.client_count() > 0 {
+                        st.broadcaster.broadcast(&ServerMsg::Sample(Box::new(sample.clone())));
+                    }
                     st.latest = Some(sample);
                 }
             });
@@ -587,6 +646,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                                 st.config.telemetry.always_on_nvml,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                            *alerts_shared.lock().unwrap() = st.config.alerts.clone();
                             let _ = save_config_to(&data_dir, &st.config);
                             st.pill.set_visible(st.config.pill.enabled);
                             st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
@@ -594,9 +654,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                                 .broadcast(&ServerMsg::ConfigUpdated(Box::new(st.config.clone())));
                         }
                         ClientMsg::SetPaused(p) => {
-                            st.paused = p;
-                            paused_shared.store(p, std::sync::atomic::Ordering::Relaxed);
-                            st.broadcaster.broadcast(&ServerMsg::PausedChanged(p));
+                            st.set_paused(p);
                         }
                         ClientMsg::OpenDashboard { tab } => {
                             st.open_dashboard(tab.as_deref());
@@ -626,7 +684,6 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
         if should_quit {
             STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.history.save_raw_checkpoint();
                     let _ = save_config_to(&data_dir, &st.config);
                 }
             });
@@ -636,8 +693,6 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
             });
             break;
         }
-
-        thread::sleep(Duration::from_millis(16));
     }
 
     let _ = HistoryRange::M1;

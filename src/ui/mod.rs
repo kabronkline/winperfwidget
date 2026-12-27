@@ -150,7 +150,9 @@ pub fn run_flyout_ui(smoke_secs: Option<u64>) {
     let _ = eframe::run_native(
         "WinPerfWidget Flyout",
         native_opts,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            client.set_waker(move || ctx.request_repaint());
             let app = flyout::FlyoutApp::new(client, smoke_secs);
             if buffered_init.is_some() {
                 app.request_snapshot();
@@ -185,7 +187,9 @@ pub fn run_dashboard_ui(initial_tab: Option<String>, smoke_secs: Option<u64>) {
     let _ = eframe::run_native(
         "WinPerfWidget Studio",
         native_opts,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            client.set_waker(move || ctx.request_repaint());
             Ok(Box::new(dashboard::DashboardApp::new(
                 client,
                 initial_tab,

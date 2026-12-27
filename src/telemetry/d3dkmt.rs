@@ -107,7 +107,15 @@ struct NodeState {
     ordinal: u32,
     bucket: EngineBucket,
     last_running_time: u64,
+    last_poll: Instant,
+    pct: f64,
 }
+
+/// `sizeof(D3DKMT_NODEMETADATA)`: the SDK packs this struct to 1 byte, and dxgkrnl rejects any
+/// other size with STATUS_INVALID_PARAMETER.
+const NODEMETADATA_SIZE: u32 = 78;
+/// Engines queried in turn on each sample while no window is attached.
+const ROTATING_NODES_PER_SAMPLE: usize = 2;
 
 struct SegmentMeta {
     id: u32,
@@ -124,7 +132,8 @@ struct AdapterEntry {
     temp_warn_c: Option<f32>,
     segments: Vec<SegmentMeta>,
     nodes: Vec<NodeState>,
-    last_sample_at: Instant,
+    /// Whose turn it is in the rotation over the other engines.
+    next_idle_node: usize,
     qs_buf: Box<[u8; D3DKMT_QS_SIZE]>,
 }
 
@@ -325,14 +334,14 @@ impl D3dkmtCollector {
                 let mut nodes = Vec::with_capacity(node_count as usize);
                 for n in 0..node_count {
                     // D3DKMT_NODEMETADATA: NodeOrdinalAndAdapterIndex (u32), EngineType (u32),
-                    // FriendlyName[32] (64 bytes), Flags (u32), GpuMmu (u8), IoMmu (u8) -> 80 bytes padded.
+                    // FriendlyName[32] (64 bytes), Flags (u32), GpuMmu (u8), IoMmu (u8) -> 78 bytes packed.
                     let mut meta_buf = [0u8; 96];
                     write_u32_le(&mut meta_buf, 0, n); // physical adapter 0 (hiword=0), node n (loword)
                     let mut qmeta = D3dkmtQueryAdapterInfo {
                         h_adapter: h,
                         query_type: KMTQAITYPE_NODEMETADATA,
                         private_driver_data: meta_buf.as_mut_ptr() as *mut c_void,
-                        private_driver_data_size: 80,
+                        private_driver_data_size: NODEMETADATA_SIZE,
                     };
                     let engine_type = if D3DKMTQueryAdapterInfo(&mut qmeta) == 0 {
                         read_u32_le(&meta_buf, 4)
@@ -367,6 +376,8 @@ impl D3dkmtCollector {
                         ordinal: n,
                         bucket,
                         last_running_time: rt,
+                        last_poll: Instant::now(),
+                        pct: 0.0,
                     });
                 }
 
@@ -390,7 +401,7 @@ impl D3dkmtCollector {
                     temp_warn_c,
                     segments,
                     nodes,
-                    last_sample_at: Instant::now(),
+                    next_idle_node: 0,
                     qs_buf,
                 });
             }
@@ -407,18 +418,13 @@ impl D3dkmtCollector {
         self.adapters.iter().map(|a| a.info.clone()).collect()
     }
 
-    pub fn sample_all(&mut self) -> Vec<GpuSample> {
+    /// `live` queries every engine. Otherwise the 3D engine and the busiest one, which set the
+    /// headline number, are queried each time and the rest take turns. RunningTime is cumulative, so
+    /// an engine that waited reports its average since the last turn and no load is missed.
+    pub fn sample_all(&mut self, live: bool) -> Vec<GpuSample> {
         let mut out = Vec::with_capacity(self.adapters.len());
-        let now = Instant::now();
 
         for a in &mut self.adapters {
-            let dt_100ns = now
-                .duration_since(a.last_sample_at)
-                .as_nanos()
-                .max(1_000_000) as f64
-                / 100.0;
-            a.last_sample_at = now;
-
             // 1. Live AdapterPerfData (0.1°C temp, 0.1% power, mem freq, fan RPM)
             let mut pd = D3dkmtAdapterPerfData::default();
             let mut qpd = D3dkmtQueryAdapterInfo {
@@ -481,7 +487,22 @@ impl D3dkmtCollector {
             let mut vdec = 0.0f64;
             let mut venc = 0.0f64;
             let mut comp = 0.0f64;
-            for node in &mut a.nodes {
+            let mut turns = ROTATING_NODES_PER_SAMPLE;
+            let count = a.nodes.len();
+            let busiest = (0..count)
+                .max_by(|&x, &y| a.nodes[x].pct.total_cmp(&a.nodes[y].pct))
+                .filter(|&n| a.nodes[n].pct > 0.0);
+            let start = a.next_idle_node;
+            for i in 0..count {
+                let n = (start + i) % count;
+                let node = &mut a.nodes[n];
+                if !live && Some(n) != busiest && node.bucket != EngineBucket::D3d {
+                    if turns == 0 {
+                        continue;
+                    }
+                    turns -= 1;
+                    a.next_idle_node = (n + 1) % count;
+                }
                 a.qs_buf.fill(0);
                 write_u32_le(&mut *a.qs_buf, 0, D3DKMT_QS_NODE);
                 write_u32_le(&mut *a.qs_buf, 4, a.luid.low_part);
@@ -489,16 +510,24 @@ impl D3dkmtCollector {
                 write_u32_le(&mut *a.qs_buf, D3DKMT_QS_TAIL_OFFSET, node.ordinal);
                 if unsafe { D3DKMTQueryStatistics(a.qs_buf.as_mut_ptr()) == 0 } {
                     let rt = read_u64_le(&*a.qs_buf, 24);
+                    let now = Instant::now();
+                    let dt_100ns = now.duration_since(node.last_poll).as_nanos().max(1_000_000) as f64 / 100.0;
                     let delta = rt.saturating_sub(node.last_running_time) as f64;
                     node.last_running_time = rt;
-                    let pct = (delta * 100.0 / dt_100ns).clamp(0.0, 100.0);
-                    match node.bucket {
-                        EngineBucket::D3d => d3d += pct,
-                        EngineBucket::VideoDecode => vdec += pct,
-                        EngineBucket::VideoEncode => venc += pct,
-                        EngineBucket::Copy => copy += pct,
-                        EngineBucket::Other => comp += pct,
-                    }
+                    node.last_poll = now;
+                    node.pct = (delta * 100.0 / dt_100ns).clamp(0.0, 100.0);
+                } else {
+                    // The driver was reset or the GPU was removed: do not keep showing the old load.
+                    node.pct = 0.0;
+                }
+            }
+            for node in &a.nodes {
+                match node.bucket {
+                    EngineBucket::D3d => d3d += node.pct,
+                    EngineBucket::VideoDecode => vdec += node.pct,
+                    EngineBucket::VideoEncode => venc += node.pct,
+                    EngineBucket::Copy => copy += node.pct,
+                    EngineBucket::Other => comp += node.pct,
                 }
             }
 

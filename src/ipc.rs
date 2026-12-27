@@ -4,18 +4,25 @@ use crate::model::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_EVENT,
+    WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 #[allow(dead_code)]
 pub const PIPE_NAME: &str = r"\\.\pipe\WinPerfWidget_v1";
@@ -73,26 +80,149 @@ pub enum ServerMsg {
     CloseFlyout,
 }
 
-struct ClientWriter {
+/// Owned Win32 event.
+struct Event(HANDLE);
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new(manual_reset: bool) -> Option<Self> {
+        unsafe { CreateEventW(None, manual_reset, false, None) }.ok().map(Self)
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Queues lines for a pipe's thread and wakes it.
+#[derive(Clone)]
+pub struct LineSender {
     tx: Sender<String>,
+    queued: Arc<Event>,
+}
+
+impl LineSender {
+    fn channel() -> Option<(Self, Receiver<String>, Arc<Event>)> {
+        let queued = Arc::new(Event::new(false)?);
+        let (tx, rx) = mpsc::channel();
+        Some((Self { tx, queued: queued.clone() }, rx, queued))
+    }
+
+    fn send(&self, line: String) -> bool {
+        let ok = self.tx.send(line).is_ok();
+        unsafe {
+            let _ = SetEvent(self.queued.0);
+        }
+        ok
+    }
+}
+
+fn is_pending(r: &windows::core::Result<()>) -> bool {
+    r.as_ref().is_err_and(|e| e.code() == ERROR_IO_PENDING.to_hresult())
+}
+
+unsafe fn write_line(h: HANDLE, line: &str, done: &Event) -> bool {
+    let mut rest = line.as_bytes();
+    while !rest.is_empty() {
+        let mut ov = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        let r = WriteFile(h, Some(rest), None, Some(&mut ov));
+        if r.is_err() && !is_pending(&r) {
+            return false;
+        }
+        let mut n = 0u32;
+        if GetOverlappedResult(h, &ov, &mut n, true).is_err() || n == 0 {
+            return false;
+        }
+        rest = &rest[n as usize..];
+    }
+    true
+}
+
+/// Moves lines both ways over an overlapped pipe until either side closes it.
+///
+/// The thread sleeps in the kernel until there is something to read or write, so an attached but
+/// quiet peer costs nothing. `on_line` returns false to stop.
+unsafe fn pump_lines(
+    h: HANDLE,
+    outgoing: &Receiver<String>,
+    queued: &Event,
+    chunk: usize,
+    mut on_line: impl FnMut(&str) -> bool,
+) {
+    let (Some(read_done), Some(write_done)) = (Event::new(true), Event::new(true)) else {
+        return;
+    };
+    let mut buf = vec![0u8; chunk];
+    let mut acc: Vec<u8> = Vec::with_capacity(chunk);
+    loop {
+        let mut ov = OVERLAPPED { hEvent: read_done.0, ..Default::default() };
+        let r = ReadFile(h, Some(&mut buf), None, Some(&mut ov));
+        if r.is_err() && !is_pending(&r) {
+            return;
+        }
+        let mut n = 0u32;
+        let mut healthy = true;
+        while healthy {
+            while let Ok(line) = outgoing.try_recv() {
+                healthy = healthy && write_line(h, &line, &write_done);
+            }
+            if !healthy {
+                break;
+            }
+            match WaitForMultipleObjects(&[read_done.0, queued.0], false, INFINITE) {
+                WAIT_OBJECT_0 => break,
+                WAIT_EVENT(1) => {}
+                _ => healthy = false,
+            }
+        }
+        if !healthy {
+            // The kernel still owns `buf` and `ov` until the read has finished.
+            let _ = CancelIoEx(h, Some(&ov));
+        }
+        if GetOverlappedResult(h, &ov, &mut n, true).is_err() || n == 0 || !healthy {
+            return;
+        }
+
+        // Only the new bytes can hold a line end. Searching all of `acc` for every chunk would make
+        // a multi-megabyte reply quadratic.
+        let mut new = &buf[..n as usize];
+        while let Some(end) = new.iter().position(|&b| b == b'\n') {
+            acc.extend_from_slice(&new[..end]);
+            new = &new[end + 1..];
+            let go_on = std::str::from_utf8(&acc).map_or(true, |t| t.trim().is_empty() || on_line(t.trim()));
+            acc.clear();
+            acc.shrink_to(64 * 1024);
+            if !go_on {
+                return;
+            }
+        }
+        acc.extend_from_slice(new);
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct IpcBroadcaster {
-    clients: Arc<Mutex<Vec<ClientWriter>>>,
+    clients: Arc<Mutex<Vec<LineSender>>>,
 }
 
 impl IpcBroadcaster {
     pub fn broadcast(&self, msg: &ServerMsg) {
+        if self.client_count() == 0 {
+            return;
+        }
         let Ok(mut line) = serde_json::to_string(msg) else {
             return;
         };
         line.push('\n');
         let mut clients = self.clients.lock().unwrap();
-        clients.retain(|c| c.tx.send(line.clone()).is_ok());
+        clients.retain(|c| c.send(line.clone()));
     }
 
-    #[allow(dead_code)]
     pub fn client_count(&self) -> usize {
         self.clients.lock().unwrap().len()
     }
@@ -100,150 +230,95 @@ impl IpcBroadcaster {
 
 pub struct IncomingClientEvent {
     pub msg: ClientMsg,
-    pub reply_tx: Sender<String>,
+    pub reply_tx: LineSender,
 }
 
+unsafe fn accept_client(connected: &Event) -> Option<HANDLE> {
+    let h = CreateNamedPipeW(
+        w!(r"\\.\pipe\WinPerfWidget_v1"),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        65_536,
+        65_536,
+        0,
+        None,
+    );
+    if h == INVALID_HANDLE_VALUE || h.0.is_null() {
+        thread::sleep(std::time::Duration::from_millis(250));
+        return None;
+    }
+    let mut ov = OVERLAPPED { hEvent: connected.0, ..Default::default() };
+    let r = ConnectNamedPipe(h, Some(&mut ov));
+    let mut n = 0u32;
+    // ERROR_PIPE_CONNECTED means the client connected before ConnectNamedPipe ran.
+    let ok = r.as_ref().map_or_else(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult(), |_| true)
+        || (is_pending(&r) && GetOverlappedResult(h, &ov, &mut n, true).is_ok());
+    if !ok {
+        let _ = CloseHandle(h);
+        return None;
+    }
+    Some(h)
+}
+
+/// `wake` runs after each message is queued, so the receiving thread can block instead of polling.
 pub fn spawn_pipe_server(
     broadcaster: IpcBroadcaster,
+    wake: fn(),
 ) -> Receiver<IncomingClientEvent> {
     let (evt_tx, evt_rx) = mpsc::channel::<IncomingClientEvent>();
 
     let _ = thread::Builder::new()
         .name("wpw-ipc".into())
         .stack_size(256 * 1024)
-        .spawn(move || loop {
-        unsafe {
-            let handle = CreateNamedPipeW(
-                w!(r"\\.\pipe\WinPerfWidget_v1"),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                65_536,
-                65_536,
-                0,
-                None,
-            );
-            if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
-                thread::sleep(std::time::Duration::from_millis(250));
-                continue;
-            }
-            let connected = ConnectNamedPipe(handle, None);
-            if connected.is_err() {
-                let err = windows::Win32::Foundation::GetLastError();
-                // ERROR_PIPE_CONNECTED (535) means client connected before ConnectNamedPipe ran.
-                if err.0 != 535 {
-                    let _ = CloseHandle(handle);
-                    continue;
-                }
-            }
-
-            let raw_handle = handle.0 as usize;
-            let (out_tx, out_rx) = mpsc::channel::<String>();
-            broadcaster
-                .clients
-                .lock()
-                .unwrap()
-                .push(ClientWriter { tx: out_tx.clone() });
-
-            let evt_tx_clone = evt_tx.clone();
-            let out_tx_clone = out_tx.clone();
-
-            // Writer thread (Wait: Windows synchronous pipes block ReadFile/WriteFile, so use separate handles?
-            // Actually Windows allows concurrent ReadFile/WriteFile only on OVERLAPPED, OR we use a simple reader+writer
-            // using cloned duplex handle? Wait: synchronous pipes serialize Read+Write on the same handle!
-            // Instead, poll/flush on a single thread or use non-blocking PeekNamedPipe!)
-            let _ = thread::Builder::new()
-                .name("wpw-pipe".into())
-                .stack_size(128 * 1024)
-                .spawn(move || {
-                    use windows::Win32::System::Pipes::PeekNamedPipe;
-                let h = HANDLE(raw_handle as *mut _);
-                let mut read_buf = [0u8; 8192];
-                let mut line_acc: Vec<u8> = Vec::with_capacity(4096);
-
-                loop {
-                    // 1) Drain all outgoing messages immediately
-                    let mut had_activity = false;
-                    while let Ok(line) = out_rx.try_recv() {
-                        had_activity = true;
-                        let bytes = line.as_bytes();
-                        let mut written_total = 0usize;
-                        let mut ok = true;
-                        while written_total < bytes.len() {
-                            let mut w = 0u32;
-                            if WriteFile(h, Some(&bytes[written_total..]), Some(&mut w), None).is_err()
-                                || w == 0
-                            {
-                                ok = false;
-                                break;
-                            }
-                            written_total += w as usize;
-                        }
-                        if !ok {
-                            let _ = FlushFileBuffers(h);
-                            let _ = DisconnectNamedPipe(h);
-                            let _ = CloseHandle(h);
-                            return;
-                        }
+        .spawn(move || {
+            let Some(connected) = Event::new(true) else { return };
+            loop {
+                let Some(pipe) = (unsafe { accept_client(&connected) }) else { continue };
+                let raw = pipe.0 as usize;
+                let Some((out, outgoing, queued)) = LineSender::channel() else {
+                    unsafe {
+                        let _ = CloseHandle(pipe);
                     }
-
-                    // 2) Non-blocking peek for incoming messages
-                    let mut avail: u32 = 0;
-                    if PeekNamedPipe(h, None, 0, None, Some(&mut avail), None).is_err() {
+                    continue;
+                };
+                broadcaster.clients.lock().unwrap().push(out.clone());
+                let evt_tx = evt_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("wpw-pipe".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || unsafe {
+                        let h = HANDLE(raw as *mut _);
+                        pump_lines(h, &outgoing, &queued, 8 * 1024, |line| {
+                            if let Ok(msg) = serde_json::from_str::<ClientMsg>(line) {
+                                let _ = evt_tx.send(IncomingClientEvent { msg, reply_tx: out.clone() });
+                                wake();
+                            }
+                            true
+                        });
                         let _ = DisconnectNamedPipe(h);
                         let _ = CloseHandle(h);
-                        return;
-                    }
-                    if avail > 0 {
-                        had_activity = true;
-                        let to_read = (avail as usize).min(read_buf.len());
-                        let mut read = 0u32;
-                        if ReadFile(h, Some(&mut read_buf[..to_read]), Some(&mut read), None).is_err()
-                            || read == 0
-                        {
-                            let _ = DisconnectNamedPipe(h);
-                            let _ = CloseHandle(h);
-                            return;
-                        }
-                        line_acc.extend_from_slice(&read_buf[..read as usize]);
-                        while let Some(pos) = line_acc.iter().position(|&b| b == b'\n') {
-                            let chunk: Vec<u8> = line_acc.drain(..=pos).collect();
-                            if let Ok(text) = std::str::from_utf8(&chunk) {
-                                let trimmed = text.trim();
-                                if !trimmed.is_empty() {
-                                    if let Ok(msg) = serde_json::from_str::<ClientMsg>(trimmed) {
-                                        let _ = evt_tx_clone.send(IncomingClientEvent {
-                                            msg,
-                                            reply_tx: out_tx_clone.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !had_activity {
-                        thread::sleep(std::time::Duration::from_millis(8));
-                    }
-                }
-            });
-        }
-    });
+                    });
+            }
+        });
 
     evt_rx
 }
 
-pub fn send_reply(tx: &Sender<String>, msg: &ServerMsg) {
+pub fn send_reply(tx: &LineSender, msg: &ServerMsg) {
     if let Ok(mut line) = serde_json::to_string(msg) {
         line.push('\n');
-        let _ = tx.send(line);
+        tx.send(line);
     }
 }
 
+type Waker = Box<dyn Fn() + Send + Sync>;
+
 /// Client connection used by Flyout and Dashboard UI processes.
 pub struct PipeClient {
-    tx: Sender<ClientMsg>,
+    tx: LineSender,
     rx: Receiver<ServerMsg>,
+    waker: Arc<OnceLock<Waker>>,
 }
 
 impl PipeClient {
@@ -258,7 +333,7 @@ impl PipeClient {
                     FILE_SHARE_MODE(0),
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                     HANDLE::default(),
                 );
                 match res {
@@ -278,99 +353,45 @@ impl PipeClient {
             return Err(format!("Failed to connect to WinPerfWidget daemon: {}", last_err));
         }
 
-        let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
-        let (in_tx, in_rx) = mpsc::channel::<ServerMsg>();
-
-        let hello = ClientMsg::Hello {
-            role: role.to_string(),
-        };
-        let _ = out_tx.send(hello);
+        let (tx, outgoing, queued) = LineSender::channel().ok_or("Failed to create an event")?;
+        let (in_tx, rx) = mpsc::channel::<ServerMsg>();
+        let waker: Arc<OnceLock<Waker>> = Arc::default();
+        let waker_thr = waker.clone();
 
         let _ = thread::Builder::new()
             .name("wpw-cli".into())
             .stack_size(256 * 1024)
-            .spawn(move || {
-                use windows::Win32::System::Pipes::PeekNamedPipe;
-            let h = HANDLE(raw_h as *mut _);
-            let mut read_buf = [0u8; 16384];
-            let mut line_acc: Vec<u8> = Vec::with_capacity(16384);
-
-            loop {
-                let mut had_activity = false;
-                while let Ok(msg) = out_rx.try_recv() {
-                    had_activity = true;
-                    if let Ok(mut line) = serde_json::to_string(&msg) {
-                        line.push('\n');
-                        let bytes = line.as_bytes();
-                        let mut written_total = 0usize;
-                        while written_total < bytes.len() {
-                            let mut w = 0u32;
-                            unsafe {
-                                if WriteFile(h, Some(&bytes[written_total..]), Some(&mut w), None)
-                                    .is_err()
-                                    || w == 0
-                                {
-                                    let _ = CloseHandle(h);
-                                    return;
-                                }
-                            }
-                            written_total += w as usize;
-                        }
+            .spawn(move || unsafe {
+                let h = HANDLE(raw_h as *mut _);
+                pump_lines(h, &outgoing, &queued, 64 * 1024, |line| {
+                    let Ok(msg) = serde_json::from_str::<ServerMsg>(line) else {
+                        return true;
+                    };
+                    let open = in_tx.send(msg).is_ok();
+                    if let Some(wake) = waker_thr.get() {
+                        wake();
                     }
-                }
+                    open
+                });
+                let _ = CloseHandle(h);
+            });
 
-                let mut avail: u32 = 0;
-                unsafe {
-                    if PeekNamedPipe(h, None, 0, None, Some(&mut avail), None).is_err() {
-                        let _ = CloseHandle(h);
-                        return;
-                    }
-                }
-                if avail > 0 {
-                    had_activity = true;
-                    let to_read = (avail as usize).min(read_buf.len());
-                    let mut read = 0u32;
-                    unsafe {
-                        if ReadFile(h, Some(&mut read_buf[..to_read]), Some(&mut read), None).is_err()
-                            || read == 0
-                        {
-                            let _ = CloseHandle(h);
-                            return;
-                        }
-                    }
-                    line_acc.extend_from_slice(&read_buf[..read as usize]);
-                    while let Some(pos) = line_acc.iter().position(|&b| b == b'\n') {
-                        let chunk: Vec<u8> = line_acc.drain(..=pos).collect();
-                        if let Ok(text) = std::str::from_utf8(&chunk) {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                if let Ok(msg) = serde_json::from_str::<ServerMsg>(trimmed) {
-                                    if in_tx.send(msg).is_err() {
-                                        unsafe {
-                                            let _ = CloseHandle(h);
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        let client = Self { tx, rx, waker };
+        client.send(ClientMsg::Hello { role: role.to_string() });
+        Ok(client)
+    }
 
-                if !had_activity {
-                    thread::sleep(std::time::Duration::from_millis(8));
-                }
-            }
-        });
-
-        Ok(Self {
-            tx: out_tx,
-            rx: in_rx,
-        })
+    /// `wake` runs on the pipe thread after each message, so the window can repaint when data
+    /// arrives instead of polling for it.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.waker.set(Box::new(wake));
     }
 
     pub fn send(&self, msg: ClientMsg) {
-        let _ = self.tx.send(msg);
+        if let Ok(mut line) = serde_json::to_string(&msg) {
+            line.push('\n');
+            self.tx.send(line);
+        }
     }
 
     pub fn try_recv(&self) -> Option<ServerMsg> {
