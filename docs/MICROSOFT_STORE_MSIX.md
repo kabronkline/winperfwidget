@@ -12,6 +12,10 @@ Configure these values on your reserved **WinPerfWidget** product in [Microsoft 
 - **`Package/Identity/Name` (`MS_STORE_IDENTITY_NAME`):** `KabronKline.WinPerfWidget`
 - **`Package/Identity/Publisher` (`MS_STORE_PUBLISHER`):** `CN=2C067164-5F88-4758-90C3-1681DB9B1A67`
 - **`Package/Properties/PublisherDisplayName` (`MS_STORE_PUBLISHER_DISPLAY_NAME`):** `Kabron Kline`
+- **Package Family Name (PFN):** `KabronKline.WinPerfWidget_j8tm7hh1nfwf4`
+- **Store ID (`MS_STORE_APP_ID`):** `9PGWNKCT78K6`
+- **Store Web URL:** `https://apps.microsoft.com/detail/9PGWNKCT78K6`
+- **Store Protocol URL:** `ms-windows-store://pdp/?productid=9PGWNKCT78K6`
 - **Privacy Policy URL:** `https://github.com/kabronkline/winperfwidget/blob/main/PRIVACY.md`
 - **Support / Website URL:** `https://github.com/kabronkline/winperfwidget`
 
@@ -86,11 +90,11 @@ Microsoft requires the **very first submission** of a new Store listing to be up
 gh secret set MS_STORE_IDENTITY_NAME          --repo kabronkline/winperfwidget --env release --body "KabronKline.WinPerfWidget"
 gh secret set MS_STORE_PUBLISHER              --repo kabronkline/winperfwidget --env release --body "CN=2C067164-5F88-4758-90C3-1681DB9B1A67"
 gh secret set MS_STORE_PUBLISHER_DISPLAY_NAME --repo kabronkline/winperfwidget --env release --body "Kabron Kline"
+gh secret set MS_STORE_APP_ID                 --repo kabronkline/winperfwidget --env release --body "9PGWNKCT78K6"
+gh secret set PARTNER_CENTER_SELLER_ID        --repo kabronkline/winperfwidget --env release --body "98026120"
 
-# Add these after reserving WinPerfWidget in Partner Center:
-gh secret set MS_STORE_APP_ID                 --repo kabronkline/winperfwidget --env release --body "<12-char Store ID>"
+# Add the 3 Microsoft Entra ID secrets for automated future submissions (v1.0.1+):
 gh secret set PARTNER_CENTER_TENANT_ID        --repo kabronkline/winperfwidget --env release
-gh secret set PARTNER_CENTER_SELLER_ID        --repo kabronkline/winperfwidget --env release
 gh secret set PARTNER_CENTER_CLIENT_ID        --repo kabronkline/winperfwidget --env release
 gh secret set PARTNER_CENTER_CLIENT_SECRET    --repo kabronkline/winperfwidget --env release
 ```
