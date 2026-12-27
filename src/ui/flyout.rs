@@ -23,10 +23,12 @@ pub struct FlyoutApp {
     smoke_exit_at: Option<Instant>,
     req_seq: u64,
     last_hist_poll: Instant,
+    nvml: Option<crate::telemetry::nvml::NvmlReader>,
 }
 
 impl FlyoutApp {
     pub fn new(client: PipeClient, smoke_secs: Option<u64>) -> Self {
+        let nvml = crate::telemetry::nvml::NvmlReader::try_new();
         Self {
             client,
             inventory: HardwareInventory::default(),
@@ -42,6 +44,7 @@ impl FlyoutApp {
             smoke_exit_at: smoke_secs.map(|s| Instant::now() + Duration::from_secs(s)),
             req_seq: 1,
             last_hist_poll: Instant::now() - Duration::from_secs(5),
+            nvml,
         }
     }
 
@@ -58,15 +61,19 @@ impl FlyoutApp {
                     latest,
                     ..
                 } => {
-                    self.inventory = *inventory;
+                    let mut inv = *inventory;
+                    crate::ui::enrich_inventory_with_nvml(self.nvml.as_ref(), &mut inv);
+                    self.inventory = inv;
                     self.config = *config;
-                    if let Some(s) = latest {
+                    if let Some(mut s) = latest {
+                        crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
                         self.history.push_back(HistoryPoint::from_sample(&s));
                         self.latest = Some(*s);
                     }
                     self.request_history();
                 }
-                ServerMsg::Sample(s) => {
+                ServerMsg::Sample(mut s) => {
+                    crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
                     if self.range == HistoryRange::M1 {
                         self.history.push_back(HistoryPoint::from_sample(&s));
                         while self.history.len() > 60 {

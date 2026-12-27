@@ -24,11 +24,13 @@ Configure these values on your reserved **WinPerfWidget** product in [Microsoft 
 ## 2. Building Locally
 
 ```powershell
-# 1. Build static-CRT release executable
-cargo build --release --target x86_64-pc-windows-msvc
+# 1. Build static-CRT release binaries (tiny daemon + ephemeral UI)
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget
+cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
 
-# 2. Verify zero forbidden MSVC runtime DLL imports
+# 2. Verify zero forbidden MSVC runtime DLL imports on both binaries
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
 
 # 3. Package unsigned MSIX & Partner Center .msixupload bundle
 node scripts/build-msix.mjs --skip-build

@@ -6,8 +6,82 @@ pub mod time_bar;
 pub mod views;
 
 use crate::ipc::{PipeClient, ServerMsg};
+use crate::model::{HardwareInventory, TelemetrySample};
+use crate::telemetry::nvml::NvmlReader;
 use crate::win32::dwm::{apply_win11_window_style, enumerate_monitors};
 use std::time::{Duration, Instant};
+
+/// Enriches inventory GPU entries with live NVML driver/VRAM metadata inside the ephemeral UI process.
+pub fn enrich_inventory_with_nvml(nvml: Option<&NvmlReader>, inv: &mut HardwareInventory) {
+    let Some(reader) = nvml else {
+        return;
+    };
+    let infos = reader.device_infos();
+    for g in &mut inv.gpus {
+        if let Some(n) = infos
+            .iter()
+            .find(|n| n.index == g.index)
+            .or_else(|| if g.has_nvml { infos.first() } else { None })
+        {
+            if !n.driver_version.is_empty() {
+                g.driver_version = n.driver_version.clone();
+            }
+            if n.vram_total_bytes > g.vram_total_bytes {
+                g.vram_total_bytes = n.vram_total_bytes;
+            }
+            g.has_nvml = true;
+        }
+    }
+}
+
+/// Overlays full NVML telemetry (Watts, power limit, core clock, boost max, PCIe Gen/Width,
+/// P-state, throttle reasons, slowdown/shutdown limits, fan RPM/%) onto an incoming daemon sample.
+pub fn enrich_sample_with_nvml(nvml: Option<&NvmlReader>, sample: &mut TelemetrySample) {
+    let Some(reader) = nvml else {
+        return;
+    };
+    let samples = reader.sample_all();
+    for g in &mut sample.gpus {
+        if let Some(nv) = samples
+            .iter()
+            .find(|s| s.index == g.index)
+            .or_else(|| samples.first())
+        {
+            g.util_pct = nv.util_pct;
+            g.mem_ctrl_pct = nv.mem_ctrl_pct;
+            if nv.vram_total_bytes > 0 {
+                g.vram_used_bytes = nv.vram_used_bytes;
+                g.vram_total_bytes = g.vram_total_bytes.max(nv.vram_total_bytes);
+            }
+            if nv.temp_c.is_some() {
+                g.temp_c = nv.temp_c;
+            }
+            g.temp_slowdown_c = nv.temp_slowdown_c.or(g.temp_slowdown_c);
+            g.temp_shutdown_c = nv.temp_shutdown_c.or(g.temp_shutdown_c);
+            g.power_w = nv.power_w.or(g.power_w);
+            g.power_limit_w = nv.power_limit_w.or(g.power_limit_w);
+            g.core_clock_mhz = nv.core_clock_mhz.or(g.core_clock_mhz);
+            g.mem_clock_mhz = nv.mem_clock_mhz.or(g.mem_clock_mhz);
+            g.max_core_clock_mhz = nv.max_core_clock_mhz.or(g.max_core_clock_mhz);
+            g.max_mem_clock_mhz = nv.max_mem_clock_mhz.or(g.max_mem_clock_mhz);
+            g.fan_pct = nv.fan_pct.or(g.fan_pct);
+            g.fan_rpm = nv.fan_rpm.or(g.fan_rpm);
+            g.fan_count = nv.fan_count.or(g.fan_count);
+            g.encoder_pct = nv.encoder_pct.or(g.encoder_pct);
+            g.decoder_pct = nv.decoder_pct.or(g.decoder_pct);
+            g.pcie_tx_kbps = nv.pcie_tx_kbps.or(g.pcie_tx_kbps);
+            g.pcie_rx_kbps = nv.pcie_rx_kbps.or(g.pcie_rx_kbps);
+            g.pcie_gen_cur = nv.pcie_gen_cur.or(g.pcie_gen_cur);
+            g.pcie_gen_max = nv.pcie_gen_max.or(g.pcie_gen_max);
+            g.pcie_width_cur = nv.pcie_width_cur.or(g.pcie_width_cur);
+            g.pcie_width_max = nv.pcie_width_max.or(g.pcie_width_max);
+            g.p_state = nv.p_state.clone().or_else(|| g.p_state.clone());
+            if !nv.throttle_reasons.is_empty() {
+                g.throttle_reasons = nv.throttle_reasons.clone();
+            }
+        }
+    }
+}
 
 pub fn run_flyout_ui(smoke_secs: Option<u64>) {
     let client = match PipeClient::connect("flyout") {

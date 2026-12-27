@@ -433,6 +433,8 @@ pub struct TelemetryConfig {
     pub net_unit: NetUnit,
     pub resource_mode: ResourceMode,
     pub launch_at_startup: bool,
+    #[serde(default)]
+    pub always_on_nvml: bool,
 }
 
 impl Default for TelemetryConfig {
@@ -444,6 +446,7 @@ impl Default for TelemetryConfig {
             net_unit: NetUnit::AutoBits,
             resource_mode: ResourceMode::UltraLight,
             launch_at_startup: false,
+            always_on_nvml: false,
         }
     }
 }

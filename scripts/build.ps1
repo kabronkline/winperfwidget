@@ -19,20 +19,19 @@ if (-not (Test-Path $vcvars)) {
     }
 }
 
-$cargoArgs = if ($Check) {
-    "check"
+$cmd = if ($Check) {
+    "cargo check --no-default-features --bin winperfwidget && cargo check --features ui --bin winperfwidget-ui"
 } elseif ($Test) {
-    "test"
+    "cargo test"
 } elseif ($Release) {
-    "build --release"
+    "cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget && cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui"
 } else {
-    "build"
+    "cargo build --no-default-features --bin winperfwidget && cargo build --features ui --bin winperfwidget-ui"
 }
 
 if (Test-Path $vcvars) {
-    $cmdLine = "`"$vcvars`" >nul && cargo $cargoArgs"
-    cmd.exe /c $cmdLine
+    cmd.exe /c "`"$vcvars`" >nul && $cmd"
 } else {
-    cmd.exe /c "cargo $cargoArgs"
+    cmd.exe /c $cmd
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

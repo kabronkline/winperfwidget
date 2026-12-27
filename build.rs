@@ -40,6 +40,10 @@ fn main() {
   </application>
 </assembly>"#,
         );
+        // Shrink default heap & main thread stack reserve on the resident daemon only
+        // (1 MB -> 64 KB heap / 128 KB stack) without affecting winperfwidget-ui.exe.
+        println!("cargo:rustc-link-arg-bin=winperfwidget=/HEAP:65536,4096");
+        println!("cargo:rustc-link-arg-bin=winperfwidget=/STACK:131072,4096");
         res.compile().expect("Failed to compile Windows resources");
     }
 }

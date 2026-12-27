@@ -62,9 +62,10 @@ Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance vie
 
 | Capability | WinPerfWidget | Windows Task Manager | Electron / WebView2 Widgets |
 | --- | :---: | :---: | :---: |
-| **Idle Daemon RAM (Private Bytes)** | **~31 MB** *(includes `nvml.dll`)* | ~60–120 MB *(window open)* | 150–400+ MB |
+| **Idle Daemon RAM (Private Working Set)** | **~2.2 MB** *(Task Manager)* | ~60–120 MB *(window open)* | 150–400+ MB |
+| **Idle Daemon Commit (Private Bytes)** | **~2.8 MB** *(zero `nvml`/`pdh`/`d2d1`)* | ~60–120 MB | 150–400+ MB |
 | **Idle Daemon CPU** | **~0.04%** system-wide | ~0.5–2% *(polling open)* | ~1–4% |
-| **Taskbar Pill + Quick Flyout** | Yes *(Direct2D + DirectWrite)* | No | Varies |
+| **Taskbar Pill + Quick Flyout** | Yes *(SDF + SSE2 DIB)* | No | Varies |
 | **Frees 100% of UI Memory on Close** | Yes *(ephemeral UI processes)* | N/A | No |
 | **Persistent 7-Day History** | Yes *(3-tier JSONL + CSV/JSON)* | No *(60s only)* | Rarely |
 | **Spike Detection + Process Attribution** | Yes | No | Rarely |
@@ -95,7 +96,7 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 ## Features
 
 ### Taskbar Pill & On-Demand Flyout
-- Translucent **Direct2D + DirectWrite** taskbar pill (`UpdateLayeredWindow`) anchored Left, Center-Left, Right, or draggable Floating — with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
+- Translucent **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left, Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
 - Customizable metric slots (`Sparkline`, `Bars`, `Ring`, `Value`) including CPU %, CPU W, RAM, GPU %, GPU Temp, Disk, and Network.
 - Anchored Fluent **Flyout** with `1m` / `5m` / `15m` / `1h` switcher, Pin toggle, `Esc` dismiss, and clickable cards that jump directly to the full view.
 - Closing the Flyout or Dashboard tears down its child process completely, returning 100% of UI memory to Windows.
@@ -150,28 +151,29 @@ This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset
 
 ## Architecture
 
-WinPerfWidget compiles to a **single ~5 MB static-CRT Rust executable** that runs as a lightweight resident daemon and spawns ephemeral on-demand UI processes only when you open the Flyout or Dashboard.
+WinPerfWidget compiles into **two lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.23 MB resident daemon** (`winperfwidget.exe`, **~2.2 MB** Task Manager RAM, **12 inbox DLL imports**) and an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open.
 
 ```mermaid
 flowchart LR
-    subgraph Collectors["Native Zero-WMI Telemetry"]
-        pdh["PDH & RAPL"]
-        smbios["SMBIOS / UEFI / ACPI"]
-        nvml["Optional nvml.dll"]
+    subgraph Collectors["Zero-PDH / Zero-NVML / Zero-WMI Telemetry"]
+        perflib["Perflib V2 (advapi32) & RAPL"]
+        ioctl["IOCTL_DISK_PERFORMANCE"]
+        d3dkmt["D3DKMT (gdi32.dll)"]
+        smbios["cpuid asm / SMBIOS / UEFI / ACPI"]
         net["GetIfTable2 & Toolhelp32"]
         shm["Read-Only HWiNFO / AIDA64"]
     end
 
-    subgraph Daemon["Resident Daemon (~31 MB private RAM)"]
+    subgraph Daemon["winperfwidget.exe (~2.2 MB Private WS)"]
         core["Collector Loop & Spike Detector"]
-        hist["3-Tier History Store (1s / 10s / 60s JSONL)"]
+        hist["Disk-Backed 3-Tier History (1s / 10s / 60s)"]
         pipe["Named Pipe IPC (WinPerfWidget_v1)"]
-        pill["Direct2D / DirectWrite Pill & System Tray"]
+        pill["SDF + SSE2 DIB Pill & System Tray"]
     end
 
-    subgraph Ephemeral["On-Demand UI Processes (freed on close)"]
-        flyout["Flyout (--ui flyout)"]
-        studio["Studio (--ui dashboard)"]
+    subgraph Ephemeral["winperfwidget-ui.exe (freed 100% on close)"]
+        flyout["Flyout (--ui flyout) + lazy nvml.dll"]
+        studio["Studio (--ui dashboard) + lazy nvml.dll"]
     end
 
     Collectors --> core
@@ -182,7 +184,7 @@ flowchart LR
     pipe <--> studio
 ```
 
-Using `D2D1_RENDER_TARGET_TYPE_SOFTWARE` for the taskbar pill and skipping `CreateDXGIFactory1` when NVML finds GPUs avoids loading heavy Direct3D shader-compiler DLLs into the background daemon — cutting daemon private memory in half.
+Using inbox **Perflib V2** (`advapi32.dll`), **`IOCTL_DISK_PERFORMANCE`**, **`D3DKMT`** (`gdi32.dll`), inline x86_64 **`cpuid`**, branchless **128-bit SSE2** pill compositing, linker **`/HEAP:65536,4096` + `/STACK:131072,4096`**, and **zero `nvml.dll`/`pdh.dll`/`d2d1.dll`/`dwrite.dll`/`D3D10Warp.dll`/`dxgi.dll`/`opengl32.dll`** in the background daemon cuts Private Bytes by **91%** (`31.09 MB → 2.79 MB`). Opening the Flyout or Studio lazily loads full `nvml.dll` inside `winperfwidget-ui.exe` for exact Watts, clocks, PCIe link width, and throttle reasons — and releases 100% of that memory the instant the window closes.
 
 ---
 
@@ -190,14 +192,16 @@ Using `D2D1_RENDER_TARGET_TYPE_SOFTWARE` for the taskbar pill and skipping `Crea
 
 Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 6000 MT/s, NVIDIA RTX 5080):
 
-| Metric | Value |
-| --- | --- |
-| Release Binary Size (`winperfwidget.exe`) | **5.28 MB** (`+crt-static`, stripped thin-LTO) |
-| MSIX Package Size | **2.74 MB** |
-| Idle Daemon CPU | **~0.043%** system-wide |
-| Idle Daemon RAM | **~49.7 MB** Working Set / **~30.9 MB** Private Bytes *(~22 MB is NVIDIA `nvml.dll`)* |
-| Flyout Open RAM *(exits cleanly on close)* | **~83.1 MB** Working Set |
-| Dashboard Open RAM *(exits cleanly on close)* | **~86.8 MB** Working Set |
+| Metric | Before Micro-Opts | After Micro-Opts | Change |
+| --- | ---: | ---: | ---: |
+| **Daemon Task Manager "Memory" (Private WS)** | 27.96 MB | **2.21 MB** | **−92.1%** |
+| **Daemon Private Bytes (Commit)** | 31.09 MB | **2.79 MB** | **−91.0%** |
+| **Daemon Total Working Set** | 54.04 MB | **14.31 MB** | **−73.5%** |
+| **Daemon Binary (`winperfwidget.exe`)** | 5.29 MB | **1.23 MB** | **−76.7%** |
+| **Resident Threads / OS Handles** | 13 / 331 | **6 / 172** | **−54% / −48%** |
+| **Daemon PE Imports** | 22 DLLs | **12 DLLs** | **−45%** |
+| **Idle Daemon CPU** | ~0.04% | **~0.076%** *(under load)* | system-wide |
+| **On-Demand UI (`winperfwidget-ui.exe`)** | ~83–87 MB | **~83–87 MB** | *0 MB when closed* |
 
 ---
 
@@ -229,11 +233,13 @@ Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 60
 # Run unit tests
 cargo test
 
-# Build optimized static-CRT release binary
-cargo build --release --target x86_64-pc-windows-msvc
+# Build optimized static-CRT release binaries (tiny daemon + ephemeral UI)
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget
+cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
 
-# Verify zero non-inbox MSVC runtime DLL imports (e.g. no VCRUNTIME140.dll)
+# Verify zero non-inbox MSVC runtime DLL imports on both binaries
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
 
 # Package unsigned Microsoft Store MSIX + .msixupload bundle
 node scripts/build-msix.mjs --skip-build
@@ -264,9 +270,9 @@ For Microsoft Partner Center submission notes (`runFullTrust` justification) and
 ├── msix/                   # AppxManifest.xml template
 ├── scripts/                # Icon generator, MSIX packager, PE import verifier & CI script
 ├── src/
-│   ├── telemetry/          # Zero-WMI collectors (inventory, PDH/RAPL, NVML, network, processes, ext_sensors, system_state)
-│   ├── ui/                 # Ephemeral egui/glow Flyout, Studio dashboard, charts & 9 views
-│   └── win32/              # Daemon loop, Direct2D/DirectWrite taskbar pill, tray & DWM helpers
+│   ├── telemetry/          # Zero-PDH/Zero-WMI collectors (Perflib V2/RAPL, D3DKMT, IOCTL disk, cpuid/SMBIOS/UEFI, NVML)
+│   ├── ui/                 # Ephemeral egui/glow Flyout, Studio dashboard, charts & 9 views (winperfwidget-ui.exe)
+│   └── win32/              # Daemon loop, SDF+SSE2 ARGB taskbar pill, tray & DWM helpers
 ├── build.rs                # Embedded Windows icon, version metadata & PerMonitorV2 manifest
 ├── CHANGELOG.md            # Release history
 ├── CONTRIBUTING.md         # Local dev workflow & contribution guidelines

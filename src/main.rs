@@ -1,15 +1,20 @@
 #![windows_subsystem = "windows"]
 
+#[allow(dead_code)]
 mod config;
+#[allow(dead_code)]
 mod format;
 mod history;
+#[allow(dead_code)]
 mod ipc;
+#[allow(dead_code)]
 mod model;
+#[allow(dead_code)]
 mod telemetry;
-mod ui;
 mod win32;
 
 use ipc::{try_send_oneshot, ClientMsg};
+use std::process::Command;
 use std::time::Duration;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -20,11 +25,27 @@ fn attach_parent_console_if_needed() {
     }
 }
 
-fn run_diag_telemetry(out_path: Option<&str>) {
+fn spawn_ui_binary(mode: &str, tab: Option<&str>, smoke_secs: Option<u64>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let ui_exe = exe.with_file_name("winperfwidget-ui.exe");
+    let mut cmd = Command::new(ui_exe);
+    cmd.arg("--ui").arg(mode);
+    if let Some(t) = tab {
+        cmd.arg("--tab").arg(t);
+    }
+    if let Some(s) = smoke_secs {
+        cmd.arg("--smoke-secs").arg(s.to_string());
+    }
+    let _ = cmd.spawn();
+}
+
+fn run_diag_telemetry(out_path: Option<&str>, use_nvml: bool) {
     let mut log = String::new();
     use std::fmt::Write;
-    let _ = writeln!(log, "=== WinPerfWidget Native Rust Telemetry Diagnostic ===");
-    let mut collector = telemetry::TelemetryCollector::new();
+    let _ = writeln!(log, "=== WinPerfWidget Native Rust Telemetry Diagnostic (nvml={}) ===", use_nvml);
+    let mut collector = telemetry::TelemetryCollector::new(use_nvml);
     let inv = collector.inventory();
     let _ = writeln!(log, "INVENTORY:");
     let _ = writeln!(log, "{}", serde_json::to_string_pretty(inv).unwrap_or_default());
@@ -176,7 +197,8 @@ fn main() {
 
     if let Some(pos) = args.iter().position(|a| a == "--diag-telemetry") {
         let out_path = args.get(pos + 1).map(|s| s.as_str()).filter(|s| !s.starts_with("--"));
-        run_diag_telemetry(out_path);
+        let use_nvml = args.iter().any(|a| a == "--nvml");
+        run_diag_telemetry(out_path, use_nvml);
         return;
     }
 
@@ -197,12 +219,8 @@ fn main() {
             .iter()
             .position(|a| a == "--tab")
             .and_then(|i| args.get(i + 1))
-            .cloned();
-        if mode == "dashboard" {
-            ui::run_dashboard_ui(tab, smoke_secs);
-        } else {
-            ui::run_flyout_ui(smoke_secs);
-        }
+            .map(|s| s.as_str());
+        spawn_ui_binary(mode, tab, smoke_secs);
         return;
     }
 

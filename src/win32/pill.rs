@@ -1,3 +1,9 @@
+//! Zero-Direct2D, zero-DirectWrite, zero-WARP software taskbar pill renderer.
+//!
+//! Draws directly into a 32-bit premultiplied BGRA `CreateDIBSection` (~45 KB for 316×36)
+//! with analytical SDF anti-aliasing for rounded rects, sparklines, bars, and ring gauges,
+//! plus grayscale anti-aliased GDI `DrawTextW` composited cleanly via Porter-Duff source-over.
+
 use crate::config::{
     find_preset, parse_hex_rgb, AppConfig, PillAnchor, PillMetricKind, PillMetricStyle, ThemeMode,
 };
@@ -7,69 +13,352 @@ use crate::win32::dwm::taskbar_rect_for_monitor;
 use std::collections::VecDeque;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
-};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-};
-use windows::core::Interface;
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowRect, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GetWindowRect, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-fn c_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: a.clamp(0.0, 1.0),
+#[derive(Clone, Copy)]
+struct Rgba {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+impl Rgba {
+    fn from_u8(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: a.clamp(0.0, 1.0),
+        }
+    }
+
+    fn from_hex(hex: &str, a: f32) -> Self {
+        let (r, g, b) = parse_hex_rgb(hex);
+        Self::from_u8(r, g, b, a)
     }
 }
 
-fn c_hex(hex: &str, a: f32) -> D2D1_COLOR_F {
-    let (r, g, b) = parse_hex_rgb(hex);
-    c_rgba(r, g, b, a)
+/// Premultiplied BGRA framebuffer helper wrapping a top-down `CreateDIBSection`.
+struct Canvas<'a> {
+    px: &'a mut [u8],
+    w: i32,
+    h: i32,
+}
+
+impl<'a> Canvas<'a> {
+    #[inline]
+    fn clear(&mut self) {
+        self.px.fill(0);
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, c: Rgba, coverage: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let sa = (c.a * coverage).clamp(0.0, 1.0);
+        if sa <= 0.001 {
+            return;
+        }
+        let idx = ((y * self.w + x) as usize) * 4;
+        let db = self.px[idx] as f32 / 255.0;
+        let dg = self.px[idx + 1] as f32 / 255.0;
+        let dr = self.px[idx + 2] as f32 / 255.0;
+        let da = self.px[idx + 3] as f32 / 255.0;
+
+        let inv = 1.0 - sa;
+        let out_b = c.b * sa + db * inv;
+        let out_g = c.g * sa + dg * inv;
+        let out_r = c.r * sa + dr * inv;
+        let out_a = sa + da * inv;
+
+        self.px[idx] = (out_b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        self.px[idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        self.px[idx + 2] = (out_r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        self.px[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+
+    fn fill_and_stroke_rounded_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        fill: Rgba,
+        border: Option<(Rgba, f32)>,
+    ) {
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let r = radius.max(0.0).min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+        let hx = (x1 - x0) * 0.5 - r;
+        let hy = (y1 - y0) * 0.5 - r;
+
+        let min_x = (x0 - 2.0).floor().max(0.0) as i32;
+        let max_x = (x1 + 2.0).ceil().min(self.w as f32 - 1.0) as i32;
+        let min_y = (y0 - 2.0).floor().max(0.0) as i32;
+        let max_y = (y1 + 2.0).ceil().min(self.h as f32 - 1.0) as i32;
+
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - hy;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let qx = (px - cx).abs() - hx;
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                let fill_cov = (0.5 - d).clamp(0.0, 1.0);
+                if fill_cov > 0.0 {
+                    self.blend_pixel(x, y, fill, fill_cov);
+                }
+                if let Some((bc, bw)) = border {
+                    let half = bw * 0.5;
+                    let bd = d.abs() - half;
+                    let bc_cov = (0.5 - bd).clamp(0.0, 1.0);
+                    if bc_cov > 0.0 {
+                        self.blend_pixel(x, y, bc, bc_cov);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba) {
+        let min_x = x0.floor().max(0.0) as i32;
+        let max_x = x1.ceil().min(self.w as f32) as i32;
+        let min_y = y0.floor().max(0.0) as i32;
+        let max_y = y1.ceil().min(self.h as f32) as i32;
+        for y in min_y..max_y {
+            let py0 = y as f32;
+            let cov_y = (y1.min(py0 + 1.0) - y0.max(py0)).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            for x in min_x..max_x {
+                let px0 = x as f32;
+                let cov_x = (x1.min(px0 + 1.0) - x0.max(px0)).clamp(0.0, 1.0);
+                if cov_x > 0.0 {
+                    self.blend_pixel(x, y, c, cov_x * cov_y);
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
+        let min_x = (cx - r - 1.5).floor().max(0.0) as i32;
+        let max_x = (cx + r + 1.5).ceil().min(self.w as f32 - 1.0) as i32;
+        let min_y = (cy - r - 1.5).floor().max(0.0) as i32;
+        let max_y = (cy + r + 1.5).ceil().min(self.h as f32 - 1.0) as i32;
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let cov = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, c, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
+        let pad = width * 0.5 + 1.5;
+        let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+        let max_x = (x0.max(x1) + pad).ceil().min(self.w as f32 - 1.0) as i32;
+        let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+        let max_y = (y0.max(y1) + pad).ceil().min(self.h as f32 - 1.0) as i32;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = vx * vx + vy * vy;
+        let half = width * 0.5;
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let d = if len2 <= 0.0001 {
+                    (px - x0).hypot(py - y0)
+                } else {
+                    let t = (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0);
+                    (px - (x0 + t * vx)).hypot(py - (y0 + t * vy))
+                };
+                let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, c, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_sparkline(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        vals: &VecDeque<f32>,
+        stroke: Rgba,
+        fill: Rgba,
+        line_w: f32,
+    ) {
+        if vals.len() < 2 {
+            return;
+        }
+        let n = vals.len();
+        let step = w / (n - 1) as f32;
+        let bottom = y + h;
+
+        // Vertical column area fill under piecewise-linear curve
+        let min_x = x.floor().max(0.0) as i32;
+        let max_x = (x + w).ceil().min(self.w as f32 - 1.0) as i32;
+        for ix in min_x..=max_x {
+            let fx = (ix as f32 + 0.5 - x).clamp(0.0, w);
+            let fi = fx / step;
+            let i0 = (fi.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let t = fi - i0 as f32;
+            let v = vals[i0] * (1.0 - t) + vals[i1] * t;
+            let top = y + h * (1.0 - (v / 100.0).clamp(0.0, 1.0));
+            let iy0 = top.floor().max(0.0) as i32;
+            let iy1 = bottom.ceil().min(self.h as f32) as i32;
+            for iy in iy0..iy1 {
+                let cov = (bottom.min(iy as f32 + 1.0) - top.max(iy as f32)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(ix, iy, fill, cov);
+                }
+            }
+        }
+
+        // Anti-aliased top polyline
+        let mut prev_x = x;
+        let mut prev_y = y + h * (1.0 - (vals[0] / 100.0).clamp(0.0, 1.0));
+        for i in 1..n {
+            let nx = x + i as f32 * step;
+            let ny = y + h * (1.0 - (vals[i] / 100.0).clamp(0.0, 1.0));
+            self.draw_line(prev_x, prev_y, nx, ny, line_w, stroke);
+            prev_x = nx;
+            prev_y = ny;
+        }
+    }
+
+    fn draw_bars(&mut self, x: f32, y: f32, w: f32, h: f32, vals: &[f32], gap: f32, color: Rgba) {
+        let count = vals.len();
+        if count == 0 {
+            return;
+        }
+        let bw = ((w - gap * (count - 1) as f32) / count as f32).max(1.5);
+        for (i, &raw) in vals.iter().enumerate() {
+            let v = (raw / 100.0).clamp(0.08, 1.0);
+            let bh = h * v;
+            let bx = x + i as f32 * (bw + gap);
+            self.fill_rect(bx, y + h - bh, bx + bw, y + h, color);
+        }
+    }
+
+    fn draw_ring(&mut self, cx: f32, cy: f32, r: f32, thickness: f32, pct: f32, color: Rgba, track: Rgba) {
+        let half = thickness * 0.5;
+        let min_x = (cx - r - half - 1.5).floor().max(0.0) as i32;
+        let max_x = (cx + r + half + 1.5).ceil().min(self.w as f32 - 1.0) as i32;
+        let min_y = (cy - r - half - 1.5).floor().max(0.0) as i32;
+        let max_y = (cy + r + half + 1.5).ceil().min(self.h as f32 - 1.0) as i32;
+        let sweep = (pct / 100.0).clamp(0.01, 1.0) * std::f32::consts::TAU;
+
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = dx.hypot(dy);
+                let ring_cov = (half + 0.5 - (dist - r).abs()).clamp(0.0, 1.0);
+                if ring_cov <= 0.0 {
+                    continue;
+                }
+                self.blend_pixel(x, y, track, ring_cov);
+
+                // Angle clockwise from 12 o'clock (-PI/2)
+                let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                if angle < 0.0 {
+                    angle += std::f32::consts::TAU;
+                }
+                if angle <= sweep {
+                    self.blend_pixel(x, y, color, ring_cov);
+                }
+            }
+        }
+    }
 }
 
 pub struct PillWindow {
     pub hwnd: HWND,
-    d2d_factory: ID2D1Factory,
-    dwrite_factory: IDWriteFactory,
-    render_target: ID2D1DCRenderTarget,
-    font_value: IDWriteTextFormat,
-    font_label: IDWriteTextFormat,
     mem_dc: HDC,
     bitmap: HBITMAP,
-    old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    text_dc: HDC,
+    text_bmp: HBITMAP,
+    text_old: HGDIOBJ,
+    text_bits: *mut u8,
     dib_w: i32,
     dib_h: i32,
-    pub cpu_hist: VecDeque<f32>,
-    pub gpu_hist: VecDeque<f32>,
-    pub mem_hist: VecDeque<f32>,
-    pub disk_hist: VecDeque<f32>,
+    font_value: HFONT,
+    font_label: HFONT,
+    font_dpi_scale_x100: i32,
+    cpu_hist: VecDeque<f32>,
+    gpu_hist: VecDeque<f32>,
+    mem_hist: VecDeque<f32>,
+    disk_hist: VecDeque<f32>,
     pub hovered: bool,
     pub visible: bool,
     pub last_rect: (i32, i32, i32, i32),
+}
+
+unsafe fn make_font(px_height: i32, semibold: bool) -> HFONT {
+    let weight = if semibold { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 };
+    CreateFontW(
+        -px_height.max(8),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        ANTIALIASED_QUALITY.0 as u32,
+        FF_DONTCARE.0 as u32,
+        w!("Segoe UI"),
+    )
+}
+
+unsafe fn alloc_dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, HGDIOBJ, *mut u8)> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0).ok()?;
+    let old = SelectObject(dc, hbmp);
+    Some((hbmp, old, ptr as *mut u8))
 }
 
 impl PillWindow {
@@ -92,134 +381,225 @@ impl PillWindow {
             )
             .ok()?;
 
-            let d2d_factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
-            let dwrite_factory: IDWriteFactory =
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let render_target = d2d_factory.CreateDCRenderTarget(&rt_props).ok()?;
-            render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            render_target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
-            let font_value = dwrite_factory
-                .CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    12.5,
-                    w!("en-US"),
-                )
-                .or_else(|_| {
-                    dwrite_factory.CreateTextFormat(
-                        w!("Segoe UI"),
-                        None,
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        12.5,
-                        w!("en-US"),
-                    )
-                })
-                .ok()?;
-            let _ = font_value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = font_value.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-            let font_label = dwrite_factory
-                .CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    9.5,
-                    w!("en-US"),
-                )
-                .or_else(|_| {
-                    dwrite_factory.CreateTextFormat(
-                        w!("Segoe UI"),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        9.5,
-                        w!("en-US"),
-                    )
-                })
-                .ok()?;
-            let _ = font_label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = font_label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
             let mem_dc = CreateCompatibleDC(HDC::default());
+            let text_dc = CreateCompatibleDC(HDC::default());
+            SetBkMode(text_dc, TRANSPARENT);
+            SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
+
             let mut pill = Self {
                 hwnd,
-                d2d_factory,
-                dwrite_factory,
-                render_target,
-                font_value,
-                font_label,
                 mem_dc,
                 bitmap: HBITMAP::default(),
-                old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ::default(),
+                old_obj: HGDIOBJ::default(),
+                bits: std::ptr::null_mut(),
+                text_dc,
+                text_bmp: HBITMAP::default(),
+                text_old: HGDIOBJ::default(),
+                text_bits: std::ptr::null_mut(),
                 dib_w: 0,
                 dib_h: 0,
-                cpu_hist: VecDeque::with_capacity(32),
-                gpu_hist: VecDeque::with_capacity(32),
-                mem_hist: VecDeque::with_capacity(32),
-                disk_hist: VecDeque::with_capacity(32),
+                font_value: HFONT::default(),
+                font_label: HFONT::default(),
+                font_dpi_scale_x100: 0,
+                cpu_hist: VecDeque::with_capacity(24),
+                gpu_hist: VecDeque::with_capacity(24),
+                mem_hist: VecDeque::with_capacity(24),
+                disk_hist: VecDeque::with_capacity(24),
                 hovered: false,
                 visible: true,
                 last_rect: (0, 0, 316, 36),
             };
             pill.ensure_dib(316, 36);
+            pill.ensure_fonts(1.0);
             Some(pill)
+        }
+    }
+
+    fn ensure_fonts(&mut self, scale: f32) {
+        let key = (scale * 100.0).round() as i32;
+        if self.font_dpi_scale_x100 == key && !self.font_value.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.font_value.0.is_null() {
+                let _ = DeleteObject(self.font_value);
+            }
+            if !self.font_label.0.is_null() {
+                let _ = DeleteObject(self.font_label);
+            }
+            self.font_value = make_font((12.5 * scale).round() as i32, true);
+            self.font_label = make_font((9.5 * scale).round() as i32, false);
+            self.font_dpi_scale_x100 = key;
         }
     }
 
     fn ensure_dib(&mut self, w: i32, h: i32) {
         let w = w.max(60);
         let h = h.max(24);
-        if self.dib_w == w && self.dib_h == h && !self.bitmap.0.is_null() {
+        if self.dib_w == w && self.dib_h == h && !self.bitmap.0.is_null() && !self.text_bmp.0.is_null() {
             return;
         }
         unsafe {
             if !self.old_obj.0.is_null() {
                 SelectObject(self.mem_dc, self.old_obj);
-                self.old_obj = windows::Win32::Graphics::Gdi::HGDIOBJ::default();
+                self.old_obj = HGDIOBJ::default();
             }
             if !self.bitmap.0.is_null() {
                 let _ = DeleteObject(self.bitmap);
                 self.bitmap = HBITMAP::default();
+                self.bits = std::ptr::null_mut();
             }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            if let Ok(hbmp) = CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                self.old_obj = SelectObject(self.mem_dc, hbmp);
+            if !self.text_old.0.is_null() {
+                SelectObject(self.text_dc, self.text_old);
+                self.text_old = HGDIOBJ::default();
+            }
+            if !self.text_bmp.0.is_null() {
+                let _ = DeleteObject(self.text_bmp);
+                self.text_bmp = HBITMAP::default();
+                self.text_bits = std::ptr::null_mut();
+            }
+
+            if let Some((hbmp, old, ptr)) = alloc_dib(self.mem_dc, w, h) {
                 self.bitmap = hbmp;
-                self.dib_w = w;
-                self.dib_h = h;
+                self.old_obj = old;
+                self.bits = ptr;
+            }
+            if let Some((hbmp, old, ptr)) = alloc_dib(self.text_dc, w, h) {
+                self.text_bmp = hbmp;
+                self.text_old = old;
+                self.text_bits = ptr;
+            }
+            self.dib_w = w;
+            self.dib_h = h;
+        }
+    }
+
+    unsafe fn draw_text_composited(
+        &self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        font: HFONT,
+        color: Rgba,
+    ) {
+        if self.text_bits.is_null() || x1 <= x0 || y1 <= y0 || text.is_empty() {
+            return;
+        }
+        let bx0 = x0.clamp(0, self.dib_w);
+        let by0 = y0.clamp(0, self.dib_h);
+        let bx1 = x1.clamp(0, self.dib_w);
+        let by1 = y1.clamp(0, self.dib_h);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+
+        // Zero only the bounding box inside the scratch DIB
+        let mask_len = (self.dib_w * self.dib_h * 4) as usize;
+        let mask = std::slice::from_raw_parts_mut(self.text_bits, mask_len);
+        let row_bytes = ((bx1 - bx0) * 4) as usize;
+        for y in by0..by1 {
+            let start = ((y * self.dib_w + bx0) * 4) as usize;
+            mask[start..start + row_bytes].fill(0);
+        }
+
+        let prev_font = SelectObject(self.text_dc, font);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rc = RECT {
+            left: bx0,
+            top: by0,
+            right: bx1,
+            bottom: by1,
+        };
+        DrawTextW(
+            self.text_dc,
+            &mut wide,
+            &mut rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(self.text_dc, prev_font);
+
+        // Composite white-on-black mask coverage onto premultiplied ARGB canvas.
+        // Uses branchless 128-bit SSE2 SIMD on x86_64 (4 pixels per iteration, zero floats).
+        let mask_ro = std::slice::from_raw_parts(self.text_bits, mask_len);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::*;
+            let sr = (color.r.clamp(0.0, 1.0) * 255.0 + 0.5) as u16;
+            let sg = (color.g.clamp(0.0, 1.0) * 255.0 + 0.5) as u16;
+            let sb = (color.b.clamp(0.0, 1.0) * 255.0 + 0.5) as u16;
+            let sa_base = (color.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let v_zero = _mm_setzero_si128();
+            let v_128 = _mm_set1_epi16(128);
+
+            // Exact unsigned round-to-nearest division by 255 for v in 0..=65025 (max 65407 <= 65535).
+            let div255 = |v: __m128i| -> __m128i {
+                let t = _mm_add_epi16(v, v_128);
+                _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8)
+            };
+
+            for y in by0..by1 {
+                let row_off = (y * self.dib_w) as usize;
+                let mut x = bx0;
+                while x + 4 <= bx1 {
+                    let idx = (row_off + x as usize) * 4;
+                    let m0 = mask_ro[idx].max(mask_ro[idx + 1]).max(mask_ro[idx + 2]);
+                    let m1 = mask_ro[idx + 4].max(mask_ro[idx + 5]).max(mask_ro[idx + 6]);
+                    let m2 = mask_ro[idx + 8].max(mask_ro[idx + 9]).max(mask_ro[idx + 10]);
+                    let m3 = mask_ro[idx + 12].max(mask_ro[idx + 13]).max(mask_ro[idx + 14]);
+                    if (m0 | m1 | m2 | m3) == 0 {
+                        x += 4;
+                        continue;
+                    }
+                    let dst_ptr = canvas.px.as_mut_ptr().add(idx) as *mut __m128i;
+                    let d = _mm_loadu_si128(dst_ptr);
+                    let d_lo = _mm_unpacklo_epi8(d, v_zero);
+                    let d_hi = _mm_unpackhi_epi8(d, v_zero);
+
+                    let s0 = ((m0 as u32 * sa_base + 127) / 255) as u16;
+                    let s1 = ((m1 as u32 * sa_base + 127) / 255) as u16;
+                    let s2 = ((m2 as u32 * sa_base + 127) / 255) as u16;
+                    let s3 = ((m3 as u32 * sa_base + 127) / 255) as u16;
+                    let i0 = (255 - s0) as i16;
+                    let i1 = (255 - s1) as i16;
+                    let i2 = (255 - s2) as i16;
+                    let i3 = (255 - s3) as i16;
+
+                    let inv_lo = _mm_set_epi16(i1, i1, i1, i1, i0, i0, i0, i0);
+                    let inv_hi = _mm_set_epi16(i3, i3, i3, i3, i2, i2, i2, i2);
+                    let src_lo = _mm_set_epi16(
+                        (s1 * 255) as i16, (s1 * sr) as i16, (s1 * sg) as i16, (s1 * sb) as i16,
+                        (s0 * 255) as i16, (s0 * sr) as i16, (s0 * sg) as i16, (s0 * sb) as i16,
+                    );
+                    let src_hi = _mm_set_epi16(
+                        (s3 * 255) as i16, (s3 * sr) as i16, (s3 * sg) as i16, (s3 * sb) as i16,
+                        (s2 * 255) as i16, (s2 * sr) as i16, (s2 * sg) as i16, (s2 * sb) as i16,
+                    );
+                    let out_lo = div255(_mm_add_epi16(src_lo, _mm_mullo_epi16(d_lo, inv_lo)));
+                    let out_hi = div255(_mm_add_epi16(src_hi, _mm_mullo_epi16(d_hi, inv_hi)));
+                    _mm_storeu_si128(dst_ptr, _mm_packus_epi16(out_lo, out_hi));
+                    x += 4;
+                }
+                for rx in x..bx1 {
+                    let idx = (row_off + rx as usize) * 4;
+                    let cov_u8 = mask_ro[idx].max(mask_ro[idx + 1]).max(mask_ro[idx + 2]);
+                    if cov_u8 > 0 {
+                        canvas.blend_pixel(rx, y, color, cov_u8 as f32 / 255.0);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for y in by0..by1 {
+            let row_off = (y * self.dib_w) as usize;
+            for x in bx0..bx1 {
+                let idx = (row_off + x as usize) * 4;
+                let cov_u8 = mask_ro[idx].max(mask_ro[idx + 1]).max(mask_ro[idx + 2]);
+                if cov_u8 > 0 {
+                    canvas.blend_pixel(x, y, color, cov_u8 as f32 / 255.0);
+                }
             }
         }
     }
@@ -335,12 +715,16 @@ impl PillWindow {
         let h = (bottom - y).max(24);
         self.last_rect = (x, y, right, bottom);
         self.ensure_dib(w, h);
+        if self.bits.is_null() {
+            return;
+        }
 
         let scale = monitors
             .get(cfg.pill.monitor_index)
             .or_else(|| monitors.first())
             .map(|m| m.dpi as f32 / 96.0)
             .unwrap_or(1.0);
+        self.ensure_fonts(scale);
 
         let default_sys = crate::model::SystemStateSample::default();
         let sys = sample.map(|s| &s.system).unwrap_or(&default_sys);
@@ -357,19 +741,18 @@ impl PillWindow {
         };
         let win_accent = if is_dark { sys.accent_light_rgb } else { sys.accent_rgb };
 
-        // Check alert state
         let mut is_warn = false;
         let mut is_crit = false;
         if cfg.alerts.pill_flash_on_alert {
             if let Some(s) = sample {
-                let check = |v: f32, r: &crate::config::AlertRule, w: &mut bool, c: &mut bool| {
+                let check = |v: f32, r: &crate::config::AlertRule, w_: &mut bool, c: &mut bool| {
                     if !r.enabled {
                         return;
                     }
                     if v >= r.critical {
                         *c = true;
                     } else if v >= r.warning {
-                        *w = true;
+                        *w_ = true;
                     }
                 };
                 check(s.cpu.total_pct, &cfg.alerts.cpu_pct, &mut is_warn, &mut is_crit);
@@ -383,133 +766,110 @@ impl PillWindow {
             }
         }
 
-        let (bg, border, text_primary, text_secondary) = if is_dark {
-            let alpha = if self.hovered {
-                (eff_opacity + 0.14).min(0.98)
-            } else {
-                eff_opacity
-            };
+        let (bg, border, text_primary, text_secondary, sep_color, track_color) = if is_dark {
+            let alpha = if self.hovered { (eff_opacity + 0.14).min(0.98) } else { eff_opacity };
             let bg = if is_crit {
-                c_rgba(92, 24, 34, alpha)
+                Rgba::from_u8(92, 24, 34, alpha)
             } else if is_warn {
-                c_rgba(92, 58, 16, alpha)
+                Rgba::from_u8(92, 58, 16, alpha)
             } else if sys.shell_color_prevalence && cfg.theme.sync_windows_accent {
-                c_rgba(win_accent[0] / 3, win_accent[1] / 3, win_accent[2] / 3, alpha)
+                Rgba::from_u8(win_accent[0] / 3, win_accent[1] / 3, win_accent[2] / 3, alpha)
             } else if self.hovered {
-                c_rgba(46, 46, 52, alpha)
+                Rgba::from_u8(46, 46, 52, alpha)
             } else {
-                c_rgba(28, 28, 32, alpha)
+                Rgba::from_u8(28, 28, 32, alpha)
             };
             let border = if is_crit {
-                c_rgba(248, 113, 113, 0.85)
+                Rgba::from_u8(248, 113, 113, 0.85)
             } else if is_warn {
-                c_rgba(251, 191, 36, 0.78)
+                Rgba::from_u8(251, 191, 36, 0.78)
             } else if self.hovered && cfg.theme.sync_windows_accent {
-                c_rgba(win_accent[0], win_accent[1], win_accent[2], 0.72)
+                Rgba::from_u8(win_accent[0], win_accent[1], win_accent[2], 0.72)
             } else if self.hovered {
-                c_rgba(255, 255, 255, 0.28)
+                Rgba::from_u8(255, 255, 255, 0.28)
             } else {
-                c_rgba(255, 255, 255, 0.13)
+                Rgba::from_u8(255, 255, 255, 0.13)
             };
-            (bg, border, c_rgba(244, 246, 250, 1.0), c_rgba(168, 174, 184, 0.92))
+            (
+                bg,
+                border,
+                Rgba::from_u8(244, 246, 250, 1.0),
+                Rgba::from_u8(168, 174, 184, 0.92),
+                Rgba::from_u8(255, 255, 255, 0.10),
+                Rgba::from_u8(255, 255, 255, 0.16),
+            )
         } else {
-            let alpha = if self.hovered {
-                (eff_opacity + 0.12).min(0.98)
-            } else {
-                eff_opacity
-            };
+            let alpha = if self.hovered { (eff_opacity + 0.12).min(0.98) } else { eff_opacity };
             let bg = if is_crit {
-                c_rgba(254, 226, 226, alpha)
+                Rgba::from_u8(254, 226, 226, alpha)
             } else if is_warn {
-                c_rgba(254, 243, 199, alpha)
+                Rgba::from_u8(254, 243, 199, alpha)
             } else if self.hovered {
-                c_rgba(255, 255, 255, alpha)
+                Rgba::from_u8(255, 255, 255, alpha)
             } else {
-                c_rgba(245, 247, 250, alpha)
+                Rgba::from_u8(245, 247, 250, alpha)
             };
             let border = if is_crit {
-                c_rgba(220, 38, 38, 0.75)
+                Rgba::from_u8(220, 38, 38, 0.75)
             } else if is_warn {
-                c_rgba(217, 119, 6, 0.7)
+                Rgba::from_u8(217, 119, 6, 0.70)
             } else if self.hovered && cfg.theme.sync_windows_accent {
-                c_rgba(win_accent[0], win_accent[1], win_accent[2], 0.65)
+                Rgba::from_u8(win_accent[0], win_accent[1], win_accent[2], 0.65)
             } else if self.hovered {
-                c_rgba(0, 0, 0, 0.20)
+                Rgba::from_u8(0, 0, 0, 0.20)
             } else {
-                c_rgba(0, 0, 0, 0.11)
+                Rgba::from_u8(0, 0, 0, 0.11)
             };
-            (bg, border, c_rgba(24, 24, 27, 1.0), c_rgba(92, 99, 112, 0.92))
+            (
+                bg,
+                border,
+                Rgba::from_u8(24, 24, 27, 1.0),
+                Rgba::from_u8(92, 99, 112, 0.92),
+                Rgba::from_u8(0, 0, 0, 0.09),
+                Rgba::from_u8(0, 0, 0, 0.12),
+            )
         };
 
         unsafe {
-            let rc = RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
+            let buf_len = (self.dib_w * self.dib_h * 4) as usize;
+            let px = std::slice::from_raw_parts_mut(self.bits, buf_len);
+            let mut canvas = Canvas {
+                px,
+                w: self.dib_w,
+                h: self.dib_h,
             };
-            if self.render_target.BindDC(self.mem_dc, &rc).is_err() {
-                return;
-            }
-            self.render_target.SetDpi(96.0 * scale, 96.0 * scale);
-            let lw = w as f32 / scale;
-            let lh = h as f32 / scale;
+            canvas.clear();
 
-            self.render_target.BeginDraw();
-            self.render_target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.75,
-                    top: 0.75,
-                    right: lw - 0.75,
-                    bottom: lh - 0.75,
-                },
-                radiusX: cfg.pill.corner_radius,
-                radiusY: cfg.pill.corner_radius,
-            };
-
-            let base_rt: ID2D1RenderTarget = self.render_target.cast().unwrap();
-            if let Ok(bg_brush) = base_rt.CreateSolidColorBrush(&bg, None) {
-                self.render_target.FillRoundedRectangle(&rr, &bg_brush);
-            }
-            if cfg.pill.show_border {
-                if let Ok(bd_brush) = base_rt.CreateSolidColorBrush(&border, None) {
-                    self.render_target.DrawRoundedRectangle(&rr, &bd_brush, 1.0, None);
-                }
-            }
+            let fw = self.dib_w as f32;
+            let fh = self.dib_h as f32;
+            let pad_edge = 0.75 * scale;
+            canvas.fill_and_stroke_rounded_rect(
+                pad_edge,
+                pad_edge,
+                fw - pad_edge,
+                fh - pad_edge,
+                cfg.pill.corner_radius * scale,
+                bg,
+                cfg.pill.show_border.then_some((border, 1.0 * scale)),
+            );
 
             let active_metrics: Vec<_> = cfg.pill.metrics.iter().filter(|m| m.enabled).collect();
             let count = active_metrics.len().max(1);
-            let pad_x = 8.0f32;
-            let usable_w = (lw - pad_x * 2.0).max(20.0);
+            let pad_x = 8.0 * scale;
+            let usable_w = (fw - pad_x * 2.0).max(20.0 * scale);
             let seg_w = usable_w / count as f32;
-
-            let text_brush = base_rt.CreateSolidColorBrush(&text_primary, None).ok();
-            let lbl_brush = base_rt.CreateSolidColorBrush(&text_secondary, None).ok();
-            let sep_brush = base_rt
-                .CreateSolidColorBrush(
-                    &if is_dark {
-                        c_rgba(255, 255, 255, 0.10)
-                    } else {
-                        c_rgba(0, 0, 0, 0.09)
-                    },
-                    None,
-                )
-                .ok();
 
             for (i, mc) in active_metrics.iter().enumerate() {
                 let sx = pad_x + (i as f32) * seg_w;
                 if i > 0 {
-                    if let Some(sb) = &sep_brush {
-                        self.render_target.DrawLine(
-                            D2D_POINT_2F { x: sx - 3.0, y: 7.0 },
-                            D2D_POINT_2F { x: sx - 3.0, y: lh - 7.0 },
-                            sb,
-                            1.0,
-                            None,
-                        );
-                    }
+                    canvas.draw_line(
+                        sx - 3.0 * scale,
+                        7.0 * scale,
+                        sx - 3.0 * scale,
+                        fh - 7.0 * scale,
+                        1.0 * scale,
+                        sep_color,
+                    );
                 }
 
                 let default_hex = match mc.kind {
@@ -521,8 +881,8 @@ impl PillWindow {
                     PillMetricKind::Network => &cfg.theme.colors.net_recv,
                 };
                 let hex = mc.custom_color.as_deref().unwrap_or(default_hex);
-                let accent = c_hex(hex, 1.0);
-                let accent_fill = c_hex(hex, 0.28);
+                let accent = Rgba::from_hex(hex, 1.0);
+                let accent_fill = Rgba::from_hex(hex, 0.28);
 
                 let (val_text, pct, hist): (String, f32, Option<&VecDeque<f32>>) = match sample {
                     None => ("--".to_string(), 0.0, None),
@@ -533,8 +893,8 @@ impl PillWindow {
                             Some(&self.cpu_hist),
                         ),
                         PillMetricKind::CpuPower => {
-                            if let Some(w) = s.cpu.package_power_w {
-                                (format!("{:.0}W", w), (w / 200.0 * 100.0).clamp(0.0, 100.0), None)
+                            if let Some(pw) = s.cpu.package_power_w {
+                                (format!("{:.0}W", pw), (pw / 200.0 * 100.0).clamp(0.0, 100.0), None)
                             } else {
                                 ("--".to_string(), 0.0, None)
                             }
@@ -572,115 +932,110 @@ impl PillWindow {
                     },
                 };
 
-                let mut tx = sx + 2.0;
-                // Optional visual graphic on left of segment
+                let mut tx = sx + 2.0 * scale;
                 match mc.style {
-                    PillMetricStyle::Sparkline if seg_w >= 54.0 => {
+                    PillMetricStyle::Sparkline if seg_w >= 54.0 * scale => {
                         if let Some(hvals) = hist {
-                            self.draw_sparkline(
+                            canvas.draw_sparkline(
                                 tx,
-                                (lh - 16.0) * 0.5,
-                                24.0,
-                                16.0,
+                                (fh - 16.0 * scale) * 0.5,
+                                24.0 * scale,
+                                16.0 * scale,
                                 hvals,
                                 accent,
                                 accent_fill,
+                                1.25 * scale,
                             );
-                            tx += 28.0;
+                            tx += 28.0 * scale;
                         }
                     }
-                    PillMetricStyle::Bars if seg_w >= 50.0 => {
+                    PillMetricStyle::Bars if seg_w >= 50.0 * scale => {
                         if let Some(hvals) = hist {
-                            self.draw_bars(tx, (lh - 16.0) * 0.5, 20.0, 16.0, hvals, accent);
-                            tx += 24.0;
-                        } else {
-                            self.draw_bars(
+                            let take = hvals.len().min(6);
+                            let start = hvals.len().saturating_sub(take);
+                            let mut bars = [0.0f32; 6];
+                            for k in 0..take {
+                                bars[k] = hvals[start + k];
+                            }
+                            canvas.draw_bars(
                                 tx,
-                                (lh - 16.0) * 0.5,
-                                14.0,
-                                16.0,
-                                &VecDeque::from([pct * 0.6, pct * 0.85, pct]),
+                                (fh - 16.0 * scale) * 0.5,
+                                20.0 * scale,
+                                16.0 * scale,
+                                &bars[..take],
+                                1.2 * scale,
                                 accent,
                             );
-                            tx += 18.0;
+                            tx += 24.0 * scale;
+                        } else {
+                            let bars = [pct * 0.6, pct * 0.85, pct];
+                            canvas.draw_bars(
+                                tx,
+                                (fh - 16.0 * scale) * 0.5,
+                                14.0 * scale,
+                                16.0 * scale,
+                                &bars,
+                                1.2 * scale,
+                                accent,
+                            );
+                            tx += 18.0 * scale;
                         }
                     }
                     PillMetricStyle::Ring => {
-                        self.draw_ring(tx + 8.0, lh * 0.5, 6.5, pct, accent, is_dark);
-                        tx += 20.0;
+                        canvas.draw_ring(
+                            tx + 8.0 * scale,
+                            fh * 0.5,
+                            6.5 * scale,
+                            2.1 * scale,
+                            pct,
+                            accent,
+                            track_color,
+                        );
+                        tx += 20.0 * scale;
                     }
                     _ => {
-                        // Small colored status dot
-                        if let Ok(dot_b) = base_rt.CreateSolidColorBrush(&accent, None) {
-                            let ell = D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: tx + 3.0, y: lh * 0.5 },
-                                radiusX: 2.5,
-                                radiusY: 2.5,
-                            };
-                            self.render_target.FillEllipse(&ell, &dot_b);
-                            tx += 9.0;
-                        }
+                        canvas.fill_circle(tx + 3.0 * scale, fh * 0.5, 2.5 * scale, accent);
+                        tx += 9.0 * scale;
                     }
                 }
 
-                let text_w = (sx + seg_w - tx - 2.0).max(20.0);
+                let text_x0 = tx.round() as i32;
+                let text_x1 = (sx + seg_w - 2.0 * scale).round().max(tx + 20.0 * scale) as i32;
                 if mc.show_label && mc.kind != PillMetricKind::Network {
-                    if let Some(lb) = &lbl_brush {
-                        let wlbl: Vec<u16> = mc.kind.label().encode_utf16().collect();
-                        let lrect = D2D_RECT_F {
-                            left: tx,
-                            top: 1.5,
-                            right: tx + text_w,
-                            bottom: lh * 0.44,
-                        };
-                        self.render_target.DrawText(
-                            &wlbl,
-                            &self.font_label,
-                            &lrect,
-                            lb,
-                            Default::default(),
-                            Default::default(),
-                        );
-                    }
-                    if let Some(tb) = &text_brush {
-                        let wval: Vec<u16> = val_text.encode_utf16().collect();
-                        let vrect = D2D_RECT_F {
-                            left: tx,
-                            top: lh * 0.36,
-                            right: tx + text_w,
-                            bottom: lh - 1.5,
-                        };
-                        self.render_target.DrawText(
-                            &wval,
-                            &self.font_value,
-                            &vrect,
-                            tb,
-                            Default::default(),
-                            Default::default(),
-                        );
-                    }
-                } else if let Some(tb) = &text_brush {
-                    let wval: Vec<u16> = val_text.encode_utf16().collect();
-                    let vrect = D2D_RECT_F {
-                        left: tx,
-                        top: 0.0,
-                        right: tx + text_w,
-                        bottom: lh,
-                    };
-                    self.render_target.DrawText(
-                        &wval,
-                        &self.font_value,
-                        &vrect,
-                        tb,
-                        Default::default(),
-                        Default::default(),
+                    self.draw_text_composited(
+                        &mut canvas,
+                        mc.kind.label(),
+                        text_x0,
+                        (1.5 * scale).round() as i32,
+                        text_x1,
+                        (fh * 0.44).round() as i32,
+                        self.font_label,
+                        text_secondary,
+                    );
+                    self.draw_text_composited(
+                        &mut canvas,
+                        &val_text,
+                        text_x0,
+                        (fh * 0.36).round() as i32,
+                        text_x1,
+                        (fh - 1.5 * scale).round() as i32,
+                        self.font_value,
+                        text_primary,
+                    );
+                } else {
+                    self.draw_text_composited(
+                        &mut canvas,
+                        &val_text,
+                        text_x0,
+                        0,
+                        text_x1,
+                        self.dib_h,
+                        self.font_value,
+                        text_primary,
                     );
                 }
             }
 
-            let _ = self.render_target.EndDraw(None, None);
-
-            // Push premultiplied ARGB bitmap to layered window
             let pt_dst = POINT { x, y };
             let size = SIZE { cx: w, cy: h };
             let pt_src = POINT { x: 0, y: 0 };
@@ -703,150 +1058,17 @@ impl PillWindow {
             );
         }
     }
-
-    unsafe fn draw_sparkline(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        vals: &VecDeque<f32>,
-        stroke: D2D1_COLOR_F,
-        fill: D2D1_COLOR_F,
-    ) {
-        if vals.len() < 2 {
-            return;
-        }
-        let Ok(geom): Result<ID2D1PathGeometry, _> = self.d2d_factory.CreatePathGeometry() else {
-            return;
-        };
-        let Ok(sink) = geom.Open() else {
-            return;
-        };
-        let step = w / (vals.len() - 1) as f32;
-        let first_y = y + h * (1.0 - (vals[0] / 100.0).clamp(0.0, 1.0));
-        sink.BeginFigure(D2D_POINT_2F { x, y: y + h }, D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLine(D2D_POINT_2F { x, y: first_y });
-        for (i, &v) in vals.iter().enumerate().skip(1) {
-            let py = y + h * (1.0 - (v / 100.0).clamp(0.0, 1.0));
-            sink.AddLine(D2D_POINT_2F { x: x + i as f32 * step, y: py });
-        }
-        sink.AddLine(D2D_POINT_2F { x: x + w, y: y + h });
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        let _ = sink.Close();
-        let base_rt: ID2D1RenderTarget = self.render_target.cast().unwrap();
-        if let Ok(fb) = base_rt.CreateSolidColorBrush(&fill, None) {
-            self.render_target.FillGeometry(&geom, &fb, None);
-        }
-
-        // Stroke line on top
-        if let Ok(line_geom) = self.d2d_factory.CreatePathGeometry() {
-            if let Ok(ls) = line_geom.Open() {
-                ls.BeginFigure(D2D_POINT_2F { x, y: first_y }, D2D1_FIGURE_BEGIN_HOLLOW);
-                for (i, &v) in vals.iter().enumerate().skip(1) {
-                    let py = y + h * (1.0 - (v / 100.0).clamp(0.0, 1.0));
-                    ls.AddLine(D2D_POINT_2F { x: x + i as f32 * step, y: py });
-                }
-                ls.EndFigure(D2D1_FIGURE_END_OPEN);
-                let _ = ls.Close();
-                if let Ok(sb) = base_rt.CreateSolidColorBrush(&stroke, None) {
-                    self.render_target.DrawGeometry(&line_geom, &sb, 1.25, None);
-                }
-            }
-        }
-    }
-
-    unsafe fn draw_bars(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        vals: &VecDeque<f32>,
-        color: D2D1_COLOR_F,
-    ) {
-        let count = vals.len().min(6);
-        if count == 0 {
-            return;
-        }
-        let base_rt: ID2D1RenderTarget = self.render_target.cast().unwrap();
-        let Ok(brush) = base_rt.CreateSolidColorBrush(&color, None) else {
-            return;
-        };
-        let gap = 1.2;
-        let bw = ((w - gap * (count - 1) as f32) / count as f32).max(1.5);
-        let start = vals.len().saturating_sub(count);
-        for i in 0..count {
-            let v = (vals[start + i] / 100.0).clamp(0.06, 1.0);
-            let bh = h * v;
-            let bx = x + i as f32 * (bw + gap);
-            self.render_target.FillRectangle(
-                &D2D_RECT_F {
-                    left: bx,
-                    top: y + h - bh,
-                    right: bx + bw,
-                    bottom: y + h,
-                },
-                &brush,
-            );
-        }
-    }
-
-    unsafe fn draw_ring(
-        &self,
-        cx: f32,
-        cy: f32,
-        r: f32,
-        pct: f32,
-        color: D2D1_COLOR_F,
-        is_dark: bool,
-    ) {
-        let track_c = if is_dark {
-            c_rgba(255, 255, 255, 0.16)
-        } else {
-            c_rgba(0, 0, 0, 0.12)
-        };
-        let base_rt: ID2D1RenderTarget = self.render_target.cast().unwrap();
-        if let Ok(tb) = base_rt.CreateSolidColorBrush(&track_c, None) {
-            let ell = D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: r,
-                radiusY: r,
-            };
-            self.render_target.DrawEllipse(&ell, &tb, 2.0, None);
-        }
-        let frac = (pct / 100.0).clamp(0.01, 0.999);
-        let segs = ((frac * 24.0).round() as usize).max(2);
-        if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
-            if let Ok(sink) = geom.Open() {
-                let start_angle = -std::f32::consts::FRAC_PI_2;
-                let total_angle = std::f32::consts::TAU * frac;
-                let p0 = D2D_POINT_2F {
-                    x: cx + r * start_angle.cos(),
-                    y: cy + r * start_angle.sin(),
-                };
-                sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-                for i in 1..=segs {
-                    let a = start_angle + total_angle * (i as f32 / segs as f32);
-                    sink.AddLine(D2D_POINT_2F {
-                        x: cx + r * a.cos(),
-                        y: cy + r * a.sin(),
-                    });
-                }
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                let _ = sink.Close();
-                if let Ok(ab) = base_rt.CreateSolidColorBrush(&color, None) {
-                    self.render_target.DrawGeometry(&geom, &ab, 2.1, None);
-                }
-            }
-        }
-    }
 }
 
 impl Drop for PillWindow {
     fn drop(&mut self) {
-        let _ = (&self.dwrite_factory,);
         unsafe {
+            if !self.font_value.0.is_null() {
+                let _ = DeleteObject(self.font_value);
+            }
+            if !self.font_label.0.is_null() {
+                let _ = DeleteObject(self.font_label);
+            }
             if !self.old_obj.0.is_null() {
                 SelectObject(self.mem_dc, self.old_obj);
             }
@@ -856,8 +1078,17 @@ impl Drop for PillWindow {
             if !self.mem_dc.0.is_null() {
                 let _ = DeleteDC(self.mem_dc);
             }
+            if !self.text_old.0.is_null() {
+                SelectObject(self.text_dc, self.text_old);
+            }
+            if !self.text_bmp.0.is_null() {
+                let _ = DeleteObject(self.text_bmp);
+            }
+            if !self.text_dc.0.is_null() {
+                let _ = DeleteDC(self.text_dc);
+            }
             if !self.hwnd.0.is_null() {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+                let _ = DestroyWindow(self.hwnd);
             }
         }
     }

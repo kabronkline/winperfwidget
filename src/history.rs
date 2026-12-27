@@ -8,10 +8,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const RAW_CAP: usize = 3_600; // 1h @ 1s
-const MEDIUM_CAP: usize = 8_640; // 24h @ 10s
-const LONG_CAP: usize = 10_080; // 7d @ 60s
+const RAW_CAP: usize = 3_600; // 1h @ 1s on disk
+const RAW_MEM_CAP: usize = 120; // 2m @ 1s resident in daemon RAM (~48 KB max); 1h on disk
+const MEDIUM_CAP: usize = 8_640; // 24h @ 10s on disk
+const LONG_CAP: usize = 10_080; // 7d @ 60s on disk
 const SPIKE_CAP: usize = 500;
+const SPIKE_MEM_CAP: usize = 64;
 const SPIKE_COOLDOWN_MS: u64 = 30_000;
 
 struct BucketAgg {
@@ -316,15 +318,16 @@ impl BucketAgg {
 
 pub struct HistoryStore {
     dir: PathBuf,
+    /// Only the most recent 15m of raw points live in daemon RAM; older raw (up to 1h),
+    /// medium (24h), and long (7d) tiers live on disk and load lazily only when queried.
     raw: VecDeque<HistoryPoint>,
-    medium: VecDeque<HistoryPoint>,
-    long: VecDeque<HistoryPoint>,
     spikes: VecDeque<SpikeEvent>,
     cur_medium: Option<BucketAgg>,
     cur_long: Option<BucketAgg>,
     last_spike_ts: HashMap<String, u64>,
     next_spike_id: u64,
-    ticks_since_checkpoint: u32,
+    ticks_since_raw_compact: u32,
+    json_scratch: Vec<u8>,
 }
 
 impl HistoryStore {
@@ -334,39 +337,50 @@ impl HistoryStore {
         let cutoff = crate::model::now_unix_ms()
             .saturating_sub((retention_days.max(1) as u64) * 24 * 60 * 60 * 1000);
 
-        let raw = load_jsonl::<HistoryPoint>(&dir.join("raw_checkpoint.jsonl"), RAW_CAP, cutoff);
-        let medium = load_jsonl::<HistoryPoint>(&dir.join("medium.jsonl"), MEDIUM_CAP, cutoff);
-        let long = load_jsonl::<HistoryPoint>(&dir.join("long.jsonl"), LONG_CAP, cutoff);
-        let spikes = load_jsonl::<SpikeEvent>(&dir.join("spikes.jsonl"), SPIKE_CAP, cutoff);
-        let next_spike_id = spikes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        // Compact disk files on startup and keep only the bounded tail in daemon RAM.
+        let mut raw_all = load_jsonl::<HistoryPoint>(&dir.join("raw_checkpoint.jsonl"), RAW_CAP, cutoff);
+        let _ = rewrite_jsonl(&dir.join("raw_checkpoint.jsonl"), &raw_all);
+        while raw_all.len() > RAW_MEM_CAP {
+            raw_all.pop_front();
+        }
 
-        // Compact old disk entries on startup
-        let _ = rewrite_jsonl(&dir.join("medium.jsonl"), &medium);
-        let _ = rewrite_jsonl(&dir.join("long.jsonl"), &long);
-        let _ = rewrite_jsonl(&dir.join("spikes.jsonl"), &spikes);
+        let medium_all = load_jsonl::<HistoryPoint>(&dir.join("medium.jsonl"), MEDIUM_CAP, cutoff);
+        let _ = rewrite_jsonl(&dir.join("medium.jsonl"), &medium_all);
+        drop(medium_all);
+
+        let long_all = load_jsonl::<HistoryPoint>(&dir.join("long.jsonl"), LONG_CAP, cutoff);
+        let _ = rewrite_jsonl(&dir.join("long.jsonl"), &long_all);
+        drop(long_all);
+
+        let mut spikes_all = load_jsonl::<SpikeEvent>(&dir.join("spikes.jsonl"), SPIKE_CAP, cutoff);
+        let next_spike_id = spikes_all.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let _ = rewrite_jsonl(&dir.join("spikes.jsonl"), &spikes_all);
+        while spikes_all.len() > SPIKE_MEM_CAP {
+            spikes_all.pop_front();
+        }
 
         Self {
             dir,
-            raw,
-            medium,
-            long,
-            spikes,
+            raw: raw_all,
+            spikes: spikes_all,
             cur_medium: None,
             cur_long: None,
             last_spike_ts: HashMap::new(),
             next_spike_id,
-            ticks_since_checkpoint: 0,
+            ticks_since_raw_compact: 0,
+            json_scratch: Vec::with_capacity(512),
         }
     }
 
     pub fn push(&mut self, sample: &TelemetrySample, alerts: &AlertsConfig) {
         let pt = HistoryPoint::from_sample(sample);
         self.raw.push_back(pt.clone());
-        while self.raw.len() > RAW_CAP {
+        while self.raw.len() > RAW_MEM_CAP {
             self.raw.pop_front();
         }
+        append_jsonl_buf(&self.dir.join("raw_checkpoint.jsonl"), &pt, &mut self.json_scratch);
 
-        // 10s medium bucket
+        // 10s medium bucket (flushed directly to disk)
         let m_start = (pt.ts / 10_000) * 10_000;
         let flush_med = match &self.cur_medium {
             Some(b) => b.bucket_start_ms != m_start,
@@ -375,18 +389,14 @@ impl HistoryStore {
         if flush_med {
             if let Some(done) = self.cur_medium.take() {
                 let agg_pt = done.finalize();
-                append_jsonl(&self.dir.join("medium.jsonl"), &agg_pt);
-                self.medium.push_back(agg_pt);
-                while self.medium.len() > MEDIUM_CAP {
-                    self.medium.pop_front();
-                }
+                append_jsonl_buf(&self.dir.join("medium.jsonl"), &agg_pt, &mut self.json_scratch);
             }
         }
         self.cur_medium
             .get_or_insert_with(|| BucketAgg::new(m_start))
             .push(&pt);
 
-        // 60s long bucket
+        // 60s long bucket (flushed directly to disk)
         let l_start = (pt.ts / 60_000) * 60_000;
         let flush_long = match &self.cur_long {
             Some(b) => b.bucket_start_ms != l_start,
@@ -395,11 +405,7 @@ impl HistoryStore {
         if flush_long {
             if let Some(done) = self.cur_long.take() {
                 let agg_pt = done.finalize();
-                append_jsonl(&self.dir.join("long.jsonl"), &agg_pt);
-                self.long.push_back(agg_pt);
-                while self.long.len() > LONG_CAP {
-                    self.long.pop_front();
-                }
+                append_jsonl_buf(&self.dir.join("long.jsonl"), &agg_pt, &mut self.json_scratch);
             }
         }
         self.cur_long
@@ -409,22 +415,26 @@ impl HistoryStore {
         // Spike detection
         self.detect_spikes(sample, alerts);
 
-        // Save raw checkpoint every 60 ticks
-        self.ticks_since_checkpoint += 1;
-        if self.ticks_since_checkpoint >= 60 {
-            self.ticks_since_checkpoint = 0;
+        // Periodically compact raw_checkpoint.jsonl to stay capped at 1h (RAW_CAP)
+        self.ticks_since_raw_compact += 1;
+        if self.ticks_since_raw_compact >= 300 {
+            self.ticks_since_raw_compact = 0;
             self.save_raw_checkpoint();
         }
     }
 
     pub fn save_raw_checkpoint(&self) {
-        let _ = rewrite_jsonl(&self.dir.join("raw_checkpoint.jsonl"), &self.raw);
+        let path = self.dir.join("raw_checkpoint.jsonl");
+        let existing = load_jsonl::<HistoryPoint>(&path, RAW_CAP, 0);
+        if existing.is_empty() && !self.raw.is_empty() {
+            let _ = rewrite_jsonl(&path, &self.raw);
+        } else if !existing.is_empty() {
+            let _ = rewrite_jsonl(&path, &existing);
+        }
     }
 
     pub fn clear(&mut self) {
         self.raw.clear();
-        self.medium.clear();
-        self.long.clear();
         self.spikes.clear();
         self.cur_medium = None;
         self.cur_long = None;
@@ -479,7 +489,7 @@ impl HistoryStore {
             self.next_spike_id += 1;
             append_jsonl(&self.dir.join("spikes.jsonl"), &ev);
             self.spikes.push_back(ev);
-            while self.spikes.len() > SPIKE_CAP {
+            while self.spikes.len() > SPIKE_MEM_CAP {
                 self.spikes.pop_front();
             }
         };
@@ -550,23 +560,32 @@ impl HistoryStore {
         let from = from_ts.unwrap_or_else(|| to.saturating_sub(range.duration_ms()));
         let span = to.saturating_sub(from);
 
+        let oldest_mem_ts = self.raw.front().map(|p| p.ts).unwrap_or(u64::MAX);
         let (tier, source): (&str, Vec<HistoryPoint>) = if span <= 65 * 60_000 {
-            ("raw", self.raw.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect())
+            if from >= oldest_mem_ts {
+                ("raw", self.raw.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect())
+            } else {
+                let disk = load_jsonl::<HistoryPoint>(&self.dir.join("raw_checkpoint.jsonl"), RAW_CAP, from);
+                ("raw", disk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect())
+            }
         } else if span <= 25 * 60 * 60_000 {
-            let mut pts: Vec<HistoryPoint> =
-                self.medium.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect();
+            let disk = load_jsonl::<HistoryPoint>(&self.dir.join("medium.jsonl"), MEDIUM_CAP, from);
+            let mut pts: Vec<HistoryPoint> = disk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
             if pts.len() < 3 {
-                pts = self.raw.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect();
+                let rdisk = load_jsonl::<HistoryPoint>(&self.dir.join("raw_checkpoint.jsonl"), RAW_CAP, from);
+                pts = rdisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
             }
             ("medium", pts)
         } else {
-            let mut pts: Vec<HistoryPoint> =
-                self.long.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect();
+            let ldisk = load_jsonl::<HistoryPoint>(&self.dir.join("long.jsonl"), LONG_CAP, from);
+            let mut pts: Vec<HistoryPoint> = ldisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
             if pts.len() < 3 {
-                pts = self.medium.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect();
+                let mdisk = load_jsonl::<HistoryPoint>(&self.dir.join("medium.jsonl"), MEDIUM_CAP, from);
+                pts = mdisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
             }
             if pts.len() < 3 {
-                pts = self.raw.iter().filter(|p| p.ts >= from && p.ts <= to).cloned().collect();
+                let rdisk = load_jsonl::<HistoryPoint>(&self.dir.join("raw_checkpoint.jsonl"), RAW_CAP, from);
+                pts = rdisk.into_iter().filter(|p| p.ts >= from && p.ts <= to).collect();
             }
             ("long", pts)
         };
@@ -593,12 +612,19 @@ impl HistoryStore {
             .collect();
         disk_stats.sort_by_key(|(idx, _)| *idx);
 
-        let spikes: Vec<SpikeEvent> = self
-            .spikes
-            .iter()
-            .filter(|s| s.ts >= from && s.ts <= to)
-            .cloned()
-            .collect();
+        let oldest_spike_ts = self.spikes.front().map(|s| s.ts).unwrap_or(u64::MAX);
+        let spikes: Vec<SpikeEvent> = if from >= oldest_spike_ts {
+            self.spikes
+                .iter()
+                .filter(|s| s.ts >= from && s.ts <= to)
+                .cloned()
+                .collect()
+        } else {
+            load_jsonl::<SpikeEvent>(&self.dir.join("spikes.jsonl"), SPIKE_CAP, from)
+                .into_iter()
+                .filter(|s| s.ts >= from && s.ts <= to)
+                .collect()
+        };
 
         HistoryQueryResult {
             range,
@@ -653,6 +679,16 @@ impl HistoryStore {
     pub fn export_json(&self, range: HistoryRange, from_ts: Option<u64>, to_ts: Option<u64>) -> String {
         let q = self.query(range, from_ts, to_ts);
         serde_json::to_string_pretty(&q).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+fn append_jsonl_buf<T: serde::Serialize>(path: &Path, item: &T, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    if serde_json::to_writer(&mut *scratch, item).is_ok() {
+        scratch.push(b'\n');
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(scratch);
+        }
     }
 }
 
@@ -794,8 +830,8 @@ mod tests {
             assert_eq!(cpu_spikes[0].top_process, "rustc.exe");
             assert_eq!(cpu_spikes[0].severity, SpikeSeverity::Critical);
 
-            assert!(!store.medium.is_empty());
-            assert!(!store.long.is_empty());
+            assert!(dir.join("history").join("medium.jsonl").exists());
+            assert!(dir.join("history").join("long.jsonl").exists());
 
             let csv = store.export_csv(HistoryRange::M5, None, None);
             assert!(csv.starts_with("timestamp_iso,ts_ms,cpu_pct"));
@@ -803,10 +839,14 @@ mod tests {
             assert!(json.contains("\"tier\""));
         }
 
-        // Reload from disk and verify persistence
+        // Reload from disk and verify persistence (raw tail capped at RAW_MEM_CAP, full 130 on disk!)
         let reloaded = HistoryStore::new(&dir, 7);
-        assert!(reloaded.raw.len() == 130);
-        assert!(!reloaded.medium.is_empty());
+        assert_eq!(reloaded.raw.len(), 130usize.min(RAW_MEM_CAP));
+        assert_eq!(
+            load_jsonl::<HistoryPoint>(&dir.join("history").join("raw_checkpoint.jsonl"), RAW_CAP, 0).len(),
+            130
+        );
+        assert!(!load_jsonl::<HistoryPoint>(&dir.join("history").join("medium.jsonl"), MEDIUM_CAP, 0).is_empty());
         assert!(!reloaded.spikes.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

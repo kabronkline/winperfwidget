@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::CStr;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HANDLE};
+#[cfg(feature = "ui")]
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
@@ -38,14 +39,17 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED};
 
-pub fn collect_inventory(nvml_infos: &[NvmlDeviceInfo]) -> HardwareInventory {
+pub fn collect_inventory(
+    nvml_infos: &[NvmlDeviceInfo],
+    d3dkmt_infos: &[GpuInventory],
+) -> HardwareInventory {
     let (memory, firmware) = collect_memory_and_firmware();
     HardwareInventory {
         cpu: collect_cpu(),
         memory,
         disks: collect_disks(),
         network: collect_network(),
-        gpus: collect_gpus(nvml_infos),
+        gpus: collect_gpus(nvml_infos, d3dkmt_infos),
         os: collect_os(),
         firmware,
     }
@@ -114,13 +118,61 @@ pub fn reg_read_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
     }
 }
 
+/// Reads the CPU brand string directly from silicon via x86_64 `cpuid` inline assembly
+/// (`0x80000002..=0x80000004`), falling back cleanly to the Registry on non-x86_64 or empty output.
+#[cfg(target_arch = "x86_64")]
+fn cpuid_brand_string() -> Option<String> {
+    unsafe fn cpuid_raw(leaf: u32) -> (u32, u32, u32, u32) {
+        let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+        // `rbx` is reserved by LLVM; save/restore it via a temp register.
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "pop rbx",
+            inout("eax") leaf => eax,
+            ebx_out = out(reg) ebx,
+            lateout("ecx") ecx,
+            lateout("edx") edx,
+            options(nostack, preserves_flags),
+        );
+        (eax, ebx, ecx, edx)
+    }
+    unsafe {
+        let max_ext = cpuid_raw(0x8000_0000).0;
+        if max_ext < 0x8000_0004 {
+            return None;
+        }
+        let mut raw = [0u8; 48];
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+            let (a, b, c, d) = cpuid_raw(leaf);
+            let off = i * 16;
+            raw[off..off + 4].copy_from_slice(&a.to_le_bytes());
+            raw[off + 4..off + 8].copy_from_slice(&b.to_le_bytes());
+            raw[off + 8..off + 12].copy_from_slice(&c.to_le_bytes());
+            raw[off + 12..off + 16].copy_from_slice(&d.to_le_bytes());
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpuid_brand_string() -> Option<String> {
+    None
+}
+
 fn collect_cpu() -> CpuInventory {
-    let name = reg_read_string(
-        HKEY_LOCAL_MACHINE,
-        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-        "ProcessorNameString",
-    )
-    .unwrap_or_else(|| "Unknown Processor".to_string());
+    let name = cpuid_brand_string()
+        .or_else(|| {
+            reg_read_string(
+                HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                "ProcessorNameString",
+            )
+        })
+        .unwrap_or_else(|| "Unknown Processor".to_string());
     let base_mhz = reg_read_dword(
         HKEY_LOCAL_MACHINE,
         r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
@@ -750,9 +802,8 @@ fn collect_disks() -> Vec<DiskInventory> {
     disks.into_values().collect()
 }
 
-fn collect_gpus(nvml_infos: &[NvmlDeviceInfo]) -> Vec<GpuInventory> {
-    // Fast path: when NVML reports GPU(s), skip CreateDXGIFactory1 so dxgi.dll, d3d11.dll,
-    // nvwgf2umx.dll (~86 MB), and nvgpucomp64.dll (~105 MB) never load into the resident daemon!
+fn collect_gpus(nvml_infos: &[NvmlDeviceInfo], d3dkmt_infos: &[GpuInventory]) -> Vec<GpuInventory> {
+    // Fast path 1: when NVML reports GPU(s), skip CreateDXGIFactory1 completely.
     if !nvml_infos.is_empty() {
         return nvml_infos
             .iter()
@@ -767,40 +818,54 @@ fn collect_gpus(nvml_infos: &[NvmlDeviceInfo]) -> Vec<GpuInventory> {
             .collect();
     }
 
-    let mut gpus = Vec::new();
-    unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            let mut idx = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(idx) {
-                if let Ok(desc) = adapter.GetDesc1() {
-                    // Skip Microsoft Basic Render Driver (software flag == 2).
-                    if (desc.Flags & 2) != 0 {
-                        idx += 1;
-                        continue;
+    // Fast path 2: when inbox D3DKMT reports GPU(s), skip CreateDXGIFactory1 so dxgi.dll,
+    // d3d11.dll, and vendor UMDs never load into the resident daemon (~0 MB extra RAM!).
+    if !d3dkmt_infos.is_empty() {
+        return d3dkmt_infos.to_vec();
+    }
+
+    #[cfg(not(feature = "ui"))]
+    {
+        Vec::new()
+    }
+
+    #[cfg(feature = "ui")]
+    {
+        let mut gpus = Vec::new();
+        unsafe {
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                let mut idx = 0u32;
+                while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                    if let Ok(desc) = adapter.GetDesc1() {
+                        // Skip Microsoft Basic Render Driver (software flag == 2).
+                        if (desc.Flags & 2) != 0 {
+                            idx += 1;
+                            continue;
+                        }
+                        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
+                        let vendor = match desc.VendorId {
+                            0x10DE => "NVIDIA",
+                            0x1002 => "AMD",
+                            0x8086 => "Intel",
+                            _ => "Other",
+                        }
+                        .to_string();
+                        gpus.push(GpuInventory {
+                            index: gpus.len() as u32,
+                            name,
+                            driver_version: String::new(),
+                            vram_total_bytes: desc.DedicatedVideoMemory as u64,
+                            has_nvml: false,
+                            vendor,
+                        });
                     }
-                    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                    let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
-                    let vendor = match desc.VendorId {
-                        0x10DE => "NVIDIA",
-                        0x1002 => "AMD",
-                        0x8086 => "Intel",
-                        _ => "Other",
-                    }
-                    .to_string();
-                    gpus.push(GpuInventory {
-                        index: gpus.len() as u32,
-                        name,
-                        driver_version: String::new(),
-                        vram_total_bytes: desc.DedicatedVideoMemory as u64,
-                        has_nvml: false,
-                        vendor,
-                    });
+                    idx += 1;
                 }
-                idx += 1;
             }
         }
+        gpus
     }
-    gpus
 }
 
 fn collect_network() -> Vec<NetworkInventory> {

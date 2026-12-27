@@ -100,6 +100,7 @@ pub fn taskbar_rect_for_monitor(mon: &MonitorInfo) -> (i32, i32, i32, i32) {
     }
 }
 
+#[allow(dead_code)]
 pub fn apply_win11_window_style(hwnd: HWND, dark_mode: bool) {
     unsafe {
         let corner = DWMWCP_ROUND;

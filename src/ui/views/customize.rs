@@ -556,6 +556,13 @@ fn draw_charts_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolved
                 }
             }
         });
+        ui.add_space(4.0);
+        changed |= ui
+            .checkbox(
+                &mut app.config.telemetry.always_on_nvml,
+                "Always-on NVIDIA NVML in background pill (exact Watts/throttling, +~19 MB RAM)",
+            )
+            .changed();
     });
 
     changed

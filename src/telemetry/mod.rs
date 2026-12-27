@@ -1,3 +1,4 @@
+pub mod d3dkmt;
 pub mod ext_sensors;
 pub mod inventory;
 pub mod network;
@@ -10,6 +11,7 @@ use crate::model::{
     now_unix_ms, CpuSample, DiskSample, GpuSample, HardwareInventory, MemorySample, SensorCategory,
     TelemetrySample,
 };
+use d3dkmt::D3dkmtCollector;
 use ext_sensors::ExternalSensorReader;
 use network::NetworkTracker;
 use nvml::NvmlReader;
@@ -21,28 +23,54 @@ use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStat
 pub struct TelemetryCollector {
     inventory: HardwareInventory,
     pdh: Option<PdhCollector>,
+    d3dkmt: Option<D3dkmtCollector>,
     nvml: Option<NvmlReader>,
     net: NetworkTracker,
     procs: ProcessTracker,
     ext: ExternalSensorReader,
+    always_on_nvml: bool,
 }
 
 impl TelemetryCollector {
-    pub fn new() -> Self {
-        let nvml = NvmlReader::try_new();
+    pub fn new(always_on_nvml: bool) -> Self {
+        let d3dkmt = D3dkmtCollector::try_new();
+        let d3dkmt_infos = d3dkmt.as_ref().map(|d| d.inventory()).unwrap_or_default();
+        // Only load nvml.dll (~19 MB driver heap) in the resident daemon when explicitly opted in!
+        let nvml = if always_on_nvml {
+            NvmlReader::try_new()
+        } else {
+            None
+        };
         let nvml_infos = nvml.as_ref().map(|r| r.device_infos()).unwrap_or(&[]);
-        let inventory = inventory::collect_inventory(nvml_infos);
-        let pdh = PdhCollector::new();
+        let inventory = inventory::collect_inventory(nvml_infos, &d3dkmt_infos);
+        // Skip heavy PDH GPU Engine/Memory counters whenever D3DKMT handles GPUs directly.
+        let pdh = PdhCollector::new(d3dkmt.is_none());
         let net = NetworkTracker::new(&inventory.network);
         let procs = ProcessTracker::new(inventory.cpu.logical_processors);
         let ext = ExternalSensorReader::new();
         Self {
             inventory,
             pdh,
+            d3dkmt,
             nvml,
             net,
             procs,
             ext,
+            always_on_nvml,
+        }
+    }
+
+    pub fn set_always_on_nvml(&mut self, enable: bool) {
+        if self.always_on_nvml == enable {
+            return;
+        }
+        self.always_on_nvml = enable;
+        if enable {
+            if self.nvml.is_none() {
+                self.nvml = NvmlReader::try_new();
+            }
+        } else {
+            self.nvml = None;
         }
     }
 
@@ -159,20 +187,31 @@ impl TelemetryCollector {
 
         let network = self.net.sample(&self.inventory.network);
 
-        // Merge NVML + PDH GPU engines/memory
+        // GPU telemetry priority: D3DKMT (0 MB RAM) -> optional NVML overlay (if opted in) -> PDH fallback
+        let d3d_samples = self.d3dkmt.as_mut().map(|d| d.sample_all()).unwrap_or_default();
         let nvml_samples = self.nvml.as_ref().map(|r| r.sample_all()).unwrap_or_default();
         let mut gpus = Vec::with_capacity(self.inventory.gpus.len());
         for g in &self.inventory.gpus {
-            if let Some(nv) = nvml_samples.iter().find(|s| s.index == g.index).or_else(|| {
-                if g.has_nvml { nvml_samples.first() } else { None }
-            }) {
+            let d3d_opt = d3d_samples.iter().find(|s| s.index == g.index);
+            let nv_opt = nvml_samples
+                .iter()
+                .find(|s| s.index == g.index)
+                .or_else(|| if g.has_nvml { nvml_samples.first() } else { None });
+
+            if let Some(nv) = nv_opt {
+                let engines = d3d_opt
+                    .map(|d| d.engines.clone())
+                    .unwrap_or_else(|| pdh_snap.gpu_engines.clone());
+                let shared = d3d_opt
+                    .map(|d| d.shared_used_bytes)
+                    .unwrap_or(pdh_snap.gpu_shared_used_bytes);
                 gpus.push(GpuSample {
                     index: g.index,
                     util_pct: nv.util_pct,
                     mem_ctrl_pct: nv.mem_ctrl_pct,
                     vram_used_bytes: nv.vram_used_bytes,
                     vram_total_bytes: nv.vram_total_bytes.max(g.vram_total_bytes),
-                    shared_used_bytes: pdh_snap.gpu_shared_used_bytes,
+                    shared_used_bytes: shared,
                     temp_c: nv.temp_c,
                     temp_slowdown_c: nv.temp_slowdown_c,
                     temp_shutdown_c: nv.temp_shutdown_c,
@@ -195,8 +234,15 @@ impl TelemetryCollector {
                     pcie_width_max: nv.pcie_width_max,
                     p_state: nv.p_state.clone(),
                     throttle_reasons: nv.throttle_reasons.clone(),
-                    engines: pdh_snap.gpu_engines.clone(),
+                    engines,
                 });
+            } else if let Some(ds) = d3d_opt {
+                let mut merged = ds.clone();
+                merged.index = g.index;
+                if merged.vram_total_bytes == 0 {
+                    merged.vram_total_bytes = g.vram_total_bytes;
+                }
+                gpus.push(merged);
             } else {
                 let util = pdh_snap
                     .gpu_engines

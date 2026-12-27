@@ -170,6 +170,7 @@ function verifyMsixArchive(msixPath, expected) {
   const requiredEntries = [
     'AppxManifest.xml',
     'app/winperfwidget.exe',
+    'app/winperfwidget-ui.exe',
     'assets/StoreLogo.png',
     'assets/Square44x44Logo.png',
     'assets/Square150x150Logo.png',
@@ -273,8 +274,17 @@ function main() {
   const displayName = 'WinPerfWidget';
 
   if (!opts.skipBuild) {
-    console.log('Building Pure Rust Windows winperfwidget.exe...');
-    runCommand('cargo', ['build', '--release', '--target', 'x86_64-pc-windows-msvc'], rootDir);
+    console.log('Building Pure Rust Windows winperfwidget.exe (daemon) and winperfwidget-ui.exe...');
+    runCommand(
+      'cargo',
+      ['build', '--release', '--target', 'x86_64-pc-windows-msvc', '--no-default-features', '--bin', 'winperfwidget'],
+      rootDir,
+    );
+    runCommand(
+      'cargo',
+      ['build', '--release', '--target', 'x86_64-pc-windows-msvc', '--features', 'ui', '--bin', 'winperfwidget-ui'],
+      rootDir,
+    );
   }
 
   const exeCandidates = opts.exePath
@@ -287,6 +297,10 @@ function main() {
   if (!exePath) {
     throw new Error(`winperfwidget.exe not found. Checked:\n  - ${exeCandidates.join('\n  - ')}`);
   }
+  const uiExePath = path.join(path.dirname(exePath), 'winperfwidget-ui.exe');
+  if (!fs.existsSync(uiExePath)) {
+    throw new Error(`winperfwidget-ui.exe not found alongside daemon at: ${uiExePath}`);
+  }
 
   const stageDir = path.join(rootDir, 'release', 'msix-stage');
   const stageAppDir = path.join(stageDir, 'app');
@@ -296,6 +310,7 @@ function main() {
   fs.mkdirSync(stageAssetsDir, { recursive: true });
 
   fs.copyFileSync(exePath, path.join(stageAppDir, 'winperfwidget.exe'));
+  fs.copyFileSync(uiExePath, path.join(stageAppDir, 'winperfwidget-ui.exe'));
 
   const appxAssetsSrc = path.join(rootDir, 'build-resources', 'appx');
   if (!fs.existsSync(appxAssetsSrc)) {

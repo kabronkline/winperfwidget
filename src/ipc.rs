@@ -108,7 +108,10 @@ pub fn spawn_pipe_server(
 ) -> Receiver<IncomingClientEvent> {
     let (evt_tx, evt_rx) = mpsc::channel::<IncomingClientEvent>();
 
-    thread::spawn(move || loop {
+    let _ = thread::Builder::new()
+        .name("wpw-ipc".into())
+        .stack_size(256 * 1024)
+        .spawn(move || loop {
         unsafe {
             let handle = CreateNamedPipeW(
                 w!(r"\\.\pipe\WinPerfWidget_v1"),
@@ -149,8 +152,11 @@ pub fn spawn_pipe_server(
             // Actually Windows allows concurrent ReadFile/WriteFile only on OVERLAPPED, OR we use a simple reader+writer
             // using cloned duplex handle? Wait: synchronous pipes serialize Read+Write on the same handle!
             // Instead, poll/flush on a single thread or use non-blocking PeekNamedPipe!)
-            thread::spawn(move || {
-                use windows::Win32::System::Pipes::PeekNamedPipe;
+            let _ = thread::Builder::new()
+                .name("wpw-pipe".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    use windows::Win32::System::Pipes::PeekNamedPipe;
                 let h = HANDLE(raw_handle as *mut _);
                 let mut read_buf = [0u8; 8192];
                 let mut line_acc: Vec<u8> = Vec::with_capacity(4096);
@@ -280,8 +286,11 @@ impl PipeClient {
         };
         let _ = out_tx.send(hello);
 
-        thread::spawn(move || {
-            use windows::Win32::System::Pipes::PeekNamedPipe;
+        let _ = thread::Builder::new()
+            .name("wpw-cli".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                use windows::Win32::System::Pipes::PeekNamedPipe;
             let h = HANDLE(raw_h as *mut _);
             let mut read_buf = [0u8; 16384];
             let mut line_acc: Vec<u8> = Vec::with_capacity(16384);

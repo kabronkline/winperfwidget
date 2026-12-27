@@ -1,15 +1,80 @@
+//! Zero-PDH native Windows telemetry collector.
+//!
+//! Replaces `pdh.dll` (which eagerly loads ~3.34 MB of English counter string tables and query
+//! heaps from `Perflib\009`) with:
+//! - **Perflib V2** (`advapi32.dll` `PerfOpenQueryHandle` / `PerfQueryCounterData`, ~17 KB buffer!)
+//!   for `Processor Information` (24-core Utility, Privileged, Performance, Actual MHz, Parking,
+//!   C1/C2/C3, Interrupts/DPC) and `Energy Meter` (RAPL Package & Per-Core Watts).
+//! - **`IOCTL_DISK_PERFORMANCE`** (`DeviceIoControl`, 88 bytes/disk, non-admin) for PhysicalDisk
+//!   active %, read/write throughput, IOPS, average response latency, and queue depth.
+
 use crate::model::{DiskSample, GpuEnginesSample};
-use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_FMT_COUNTERVALUE,
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::time::Instant;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
+const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+const PERF_WILDCARD_COUNTER: u32 = 0xFFFF_FFFF;
+const PERF_WILDCARD_INSTANCE_ID: u32 = 0xFFFF_FFFF;
+const PERF_COUNTERSET: u32 = 6;
+
+// Standard Windows Perflib V2 GUIDs (little-endian layout matching windows GUID struct).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// Processor Information: {b4fc721a-0378-476f-89ba-a5a79f810b36}
+const GUID_PROCESSOR_INFO: Guid = Guid {
+    data1: 0xb4fc_721a,
+    data2: 0x0378,
+    data3: 0x476f,
+    data4: [0x89, 0xba, 0xa5, 0xa7, 0x9f, 0x81, 0x0b, 0x36],
 };
 
-type PdhQuery = isize;
-type PdhCounter = isize;
+// Energy Meter (RAPL): {06ebf20d-17fb-4338-a08d-7a99f17ca678}
+const GUID_ENERGY_METER: Guid = Guid {
+    data1: 0x06eb_f20d,
+    data2: 0x17fb,
+    data3: 0x4338,
+    data4: [0xa0, 0x8d, 0x7a, 0x99, 0xf1, 0x7c, 0xa6, 0x78],
+};
+
+#[repr(C)]
+struct PerfCounterIdentifier {
+    counter_set_guid: Guid,
+    status: u32,
+    size: u32,
+    counter_id: u32,
+    instance_id: u32,
+    index: u32,
+    reserved: u32,
+    wildcard_name: [u16; 2], // "*\0"
+    pad: [u16; 2],           // align to 48 bytes
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn PerfOpenQueryHandle(machine: *const u16, ph_query: *mut *mut c_void) -> u32;
+    fn PerfCloseQueryHandle(h_query: *mut c_void) -> u32;
+    fn PerfAddCounters(h_query: *mut c_void, p_counters: *mut u8, cb_counters: u32) -> u32;
+    fn PerfQueryCounterData(
+        h_query: *mut c_void,
+        p_data: *mut u8,
+        cb_data: u32,
+        pcb_needed: *mut u32,
+    ) -> u32;
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct PdhSnapshot {
@@ -33,128 +98,106 @@ pub struct PdhSnapshot {
     pub gpu_shared_used_bytes: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ProcPrev {
+    time_100ns: i64,
+    proc_time: i64,
+    priv_time: i64,
+    interrupts: u64,
+    dpc_time: i64,
+    int_time: i64,
+    c1_time: i64,
+    c2_time: i64,
+    c3_time: i64,
+    perf_num: i64,
+    perf_base: i64,
+    util_num: i64,
+    util_base: i64,
+    priv_util_num: i64,
+    priv_util_base: i64,
+    actual_freq_num: i64,
+    actual_freq_base: i64,
+    parked: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EnergyPrev {
+    energy: u64,
+    time_100ns: u64,
+    power_num: i64,
+    power_base: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiskRaw {
+    bytes_read: i64,
+    bytes_written: i64,
+    read_time: i64,
+    write_time: i64,
+    idle_time: i64,
+    read_count: u32,
+    write_count: u32,
+    queue_depth: u32,
+    query_time: i64,
+}
+
+struct DiskHandleEntry {
+    index: u32,
+    handle: HANDLE,
+    prev: Option<DiskRaw>,
+    prev_at: Instant,
+}
+
+impl Drop for DiskHandleEntry {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.0.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 pub struct PdhCollector {
-    query: PdhQuery,
-    cpu_total: PdhCounter,
-    cpu_kernel: PdhCounter,
-    cpu_perf: PdhCounter,
-    cpu_interrupt: PdhCounter,
-    cpu_dpc: PdhCounter,
-    cpu_c1: PdhCounter,
-    cpu_c2: PdhCounter,
-    cpu_c3: PdhCounter,
-    cpu_int_rate: PdhCounter,
-    cpu_cores: PdhCounter,
-    cpu_cores_mhz: PdhCounter,
-    cpu_cores_parked: PdhCounter,
-    energy_power: PdhCounter,
-    disk_time: PdhCounter,
-    disk_read_bps: PdhCounter,
-    disk_write_bps: PdhCounter,
-    disk_read_iops: PdhCounter,
-    disk_write_iops: PdhCounter,
-    disk_avg_sec: PdhCounter,
-    disk_queue: PdhCounter,
-    gpu_query: Option<PdhQuery>,
-    gpu_engine: Option<PdhCounter>,
-    gpu_ded_mem: Option<PdhCounter>,
-    gpu_shared_mem: Option<PdhCounter>,
-    last_gpu_refresh: Instant,
-    byte_buf: Vec<u8>,
+    perf_query: *mut c_void,
+    pi_index: u32,
+    em_index: u32,
+    data_buf: Vec<u8>,
+    prev_pi: HashMap<String, ProcPrev>,
+    prev_em: HashMap<String, EnergyPrev>,
+    prev_perf_100ns: i64,
+    disks: Vec<DiskHandleEntry>,
 }
 
 unsafe impl Send for PdhCollector {}
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn read_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn read_i64(b: &[u8], o: usize) -> i64 {
+    i64::from_le_bytes([
+        b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+    ])
+}
+fn read_u64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([
+        b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+    ])
 }
 
-unsafe fn add_counter(query: PdhQuery, path: &str) -> Option<PdhCounter> {
-    let w = wide(path);
-    let mut counter: PdhCounter = 0;
-    let status = PdhAddEnglishCounterW(query, PCWSTR(w.as_ptr()), 0, &mut counter);
-    if status == 0 {
-        Some(counter)
-    } else {
-        None
-    }
-}
-
-unsafe fn read_double(counter: PdhCounter) -> f64 {
-    if counter == 0 {
-        return 0.0;
-    }
-    let mut val = PDH_FMT_COUNTERVALUE::default();
-    let status = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut val);
-    if status == 0 {
-        let d = val.Anonymous.doubleValue;
-        if d.is_finite() { d } else { 0.0 }
-    } else {
-        0.0
-    }
-}
-
-unsafe fn read_array(counter: PdhCounter, buf: &mut Vec<u8>) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
-    if counter == 0 {
-        return out;
-    }
-    let mut buf_size: u32 = 0;
-    let mut item_count: u32 = 0;
-    let status = PdhGetFormattedCounterArrayW(
-        counter,
-        PDH_FMT_DOUBLE,
-        &mut buf_size,
-        &mut item_count,
-        None,
-    );
-    if status != PDH_MORE_DATA && status != 0 {
-        return out;
-    }
-    if buf_size == 0 {
-        return out;
-    }
-    if buf.len() < buf_size as usize {
-        buf.resize(buf_size as usize + 1024, 0);
-    }
-    let mut actual_size = buf.len() as u32;
-    let status2 = PdhGetFormattedCounterArrayW(
-        counter,
-        PDH_FMT_DOUBLE,
-        &mut actual_size,
-        &mut item_count,
-        Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
-    );
-    if status2 != 0 {
-        return out;
-    }
-    let items = std::slice::from_raw_parts(
-        buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-        item_count as usize,
-    );
-    out.reserve(items.len());
-    for item in items {
-        let name = pwstr_to_string(item.szName);
-        let d = item.FmtValue.Anonymous.doubleValue;
-        let val = if d.is_finite() { d } else { 0.0 };
-        out.push((name, val));
-    }
-    out
-}
-
-unsafe fn pwstr_to_string(p: PWSTR) -> String {
-    if p.0.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    while *p.0.add(len) != 0 {
-        len += 1;
-        if len > 512 {
+fn read_utf16_z(b: &[u8], o: usize, max_bytes: usize) -> String {
+    let end = (o + max_bytes).min(b.len());
+    let mut u16s = Vec::new();
+    let mut p = o;
+    while p + 2 <= end {
+        let v = u16::from_le_bytes([b[p], b[p + 1]]);
+        if v == 0 {
             break;
         }
+        u16s.push(v);
+        p += 2;
     }
-    let slice = std::slice::from_raw_parts(p.0, len);
-    String::from_utf16_lossy(slice)
+    String::from_utf16_lossy(&u16s)
 }
 
 fn parse_core_key(instance: &str) -> Option<(u32, u32)> {
@@ -167,326 +210,476 @@ fn parse_core_key(instance: &str) -> Option<(u32, u32)> {
     Some((sock, core))
 }
 
-fn parse_disk_index(instance: &str) -> Option<u32> {
-    if instance.eq_ignore_ascii_case("_Total") {
+fn open_disk_perf_handle(index: u32) -> Option<HANDLE> {
+    let path: Vec<u16> = format!(r"\\.\PhysicalDrive{}", index)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h = CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0, // Zero access mask works non-admin for IOCTL_DISK_PERFORMANCE
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            HANDLE::default(),
+        )
+        .ok()?;
+        if h == INVALID_HANDLE_VALUE || h.0.is_null() {
+            return None;
+        }
+        Some(h)
+    }
+}
+
+fn read_disk_perf(h: HANDLE) -> Option<DiskRaw> {
+    let mut buf = [0u8; 128];
+    let mut ret: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_DISK_PERFORMANCE,
+            None,
+            0,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
+            Some(&mut ret),
+            None,
+        )
+        .is_ok()
+    };
+    if !ok || ret < 64 {
         return None;
     }
-    let first = instance.split_whitespace().next()?;
-    first.parse::<u32>().ok()
+    Some(DiskRaw {
+        bytes_read: read_i64(&buf, 0),
+        bytes_written: read_i64(&buf, 8),
+        read_time: read_i64(&buf, 16),
+        write_time: read_i64(&buf, 24),
+        idle_time: read_i64(&buf, 32),
+        read_count: read_u32(&buf, 40),
+        write_count: read_u32(&buf, 44),
+        queue_depth: read_u32(&buf, 48),
+        query_time: read_i64(&buf, 56),
+    })
+}
+
+fn make_identifier(guid: Guid) -> PerfCounterIdentifier {
+    PerfCounterIdentifier {
+        counter_set_guid: guid,
+        status: 0,
+        size: std::mem::size_of::<PerfCounterIdentifier>() as u32,
+        counter_id: PERF_WILDCARD_COUNTER,
+        instance_id: PERF_WILDCARD_INSTANCE_ID,
+        index: 0,
+        reserved: 0,
+        wildcard_name: [b'*' as u16, 0],
+        pad: [0, 0],
+    }
 }
 
 impl PdhCollector {
-    pub fn new() -> Option<Self> {
+    pub fn new(_with_gpu: bool) -> Option<Self> {
         unsafe {
-            let mut query: PdhQuery = 0;
-            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
-                return None;
-            }
-            let cpu_total = add_counter(query, r"\Processor Information(_Total)\% Processor Utility")
-                .or_else(|| add_counter(query, r"\Processor(_Total)\% Processor Time"))
-                .unwrap_or(0);
-            let cpu_kernel = add_counter(query, r"\Processor Information(_Total)\% Privileged Utility")
-                .or_else(|| add_counter(query, r"\Processor(_Total)\% Privileged Time"))
-                .unwrap_or(0);
-            let cpu_perf = add_counter(query, r"\Processor Information(_Total)\% Processor Performance")
-                .unwrap_or(0);
-            let cpu_interrupt = add_counter(query, r"\Processor Information(_Total)\% Interrupt Time")
-                .unwrap_or(0);
-            let cpu_dpc = add_counter(query, r"\Processor Information(_Total)\% DPC Time")
-                .unwrap_or(0);
-            let cpu_c1 = add_counter(query, r"\Processor Information(_Total)\% C1 Time")
-                .unwrap_or(0);
-            let cpu_c2 = add_counter(query, r"\Processor Information(_Total)\% C2 Time")
-                .unwrap_or(0);
-            let cpu_c3 = add_counter(query, r"\Processor Information(_Total)\% C3 Time")
-                .unwrap_or(0);
-            let cpu_int_rate = add_counter(query, r"\Processor Information(_Total)\Interrupts/sec")
-                .unwrap_or(0);
-            let cpu_cores = add_counter(query, r"\Processor Information(*)\% Processor Utility")
-                .or_else(|| add_counter(query, r"\Processor(*)\% Processor Time"))
-                .unwrap_or(0);
-            let cpu_cores_mhz = add_counter(query, r"\Processor Information(*)\Actual Frequency")
-                .unwrap_or(0);
-            let cpu_cores_parked = add_counter(query, r"\Processor Information(*)\Parking Status")
-                .unwrap_or(0);
-            let energy_power = add_counter(query, r"\Energy Meter(*)\Power")
-                .unwrap_or(0);
-
-            let disk_time = add_counter(query, r"\PhysicalDisk(*)\% Disk Time").unwrap_or(0);
-            let disk_read_bps = add_counter(query, r"\PhysicalDisk(*)\Disk Read Bytes/sec").unwrap_or(0);
-            let disk_write_bps = add_counter(query, r"\PhysicalDisk(*)\Disk Write Bytes/sec").unwrap_or(0);
-            let disk_read_iops = add_counter(query, r"\PhysicalDisk(*)\Disk Reads/sec").unwrap_or(0);
-            let disk_write_iops = add_counter(query, r"\PhysicalDisk(*)\Disk Writes/sec").unwrap_or(0);
-            let disk_avg_sec = add_counter(query, r"\PhysicalDisk(*)\Avg. Disk sec/Transfer").unwrap_or(0);
-            let disk_queue = add_counter(query, r"\PhysicalDisk(*)\Current Disk Queue Length").unwrap_or(0);
-
-            // Separate query for volatile GPU Engine instances so closing PIDs never disturb CPU/Disk.
-            let mut gpu_query: PdhQuery = 0;
-            let (gpu_q_opt, gpu_engine, gpu_ded_mem, gpu_shared_mem) =
-                if PdhOpenQueryW(PCWSTR::null(), 0, &mut gpu_query) == 0 {
-                    let eng = add_counter(gpu_query, r"\GPU Engine(*)\Utilization Percentage");
-                    let ded = add_counter(gpu_query, r"\GPU Adapter Memory(*)\Dedicated Usage");
-                    let shr = add_counter(gpu_query, r"\GPU Adapter Memory(*)\Shared Usage");
-                    (Some(gpu_query), eng, ded, shr)
-                } else {
-                    (None, None, None, None)
-                };
-
-            let _ = PdhCollectQueryData(query);
-            if let Some(gq) = gpu_q_opt {
-                let _ = PdhCollectQueryData(gq);
+            let mut hq: *mut c_void = std::ptr::null_mut();
+            let mut pi_index = u32::MAX;
+            let mut em_index = u32::MAX;
+            if PerfOpenQueryHandle(std::ptr::null(), &mut hq) == 0 && !hq.is_null() {
+                let mut ids = [
+                    make_identifier(GUID_PROCESSOR_INFO),
+                    make_identifier(GUID_ENERGY_METER),
+                ];
+                let cb = std::mem::size_of_val(&ids) as u32;
+                let _ = PerfAddCounters(hq, ids.as_mut_ptr() as *mut u8, cb);
+                if ids[0].status == 0 {
+                    pi_index = ids[0].index;
+                }
+                if ids[1].status == 0 {
+                    em_index = ids[1].index;
+                }
             }
 
-            Some(Self {
-                query,
-                cpu_total,
-                cpu_kernel,
-                cpu_perf,
-                cpu_interrupt,
-                cpu_dpc,
-                cpu_c1,
-                cpu_c2,
-                cpu_c3,
-                cpu_int_rate,
-                cpu_cores,
-                cpu_cores_mhz,
-                cpu_cores_parked,
-                energy_power,
-                disk_time,
-                disk_read_bps,
-                disk_write_bps,
-                disk_read_iops,
-                disk_write_iops,
-                disk_avg_sec,
-                disk_queue,
-                gpu_query: gpu_q_opt,
-                gpu_engine,
-                gpu_ded_mem,
-                gpu_shared_mem,
-                last_gpu_refresh: Instant::now(),
-                byte_buf: Vec::with_capacity(64 * 1024),
-            })
-        }
-    }
-
-    fn refresh_gpu_counters(&mut self) {
-        unsafe {
-            if let Some(gq) = self.gpu_query {
-                if let Some(c) = self.gpu_engine.take() {
-                    let _ = PdhRemoveCounter(c);
+            let mut disks = Vec::new();
+            for idx in 0..16u32 {
+                if let Some(h) = open_disk_perf_handle(idx) {
+                    let prev = read_disk_perf(h);
+                    if prev.is_some() {
+                        disks.push(DiskHandleEntry {
+                            index: idx,
+                            handle: h,
+                            prev,
+                            prev_at: Instant::now(),
+                        });
+                    } else {
+                        let _ = CloseHandle(h);
+                    }
                 }
-                if let Some(c) = self.gpu_ded_mem.take() {
-                    let _ = PdhRemoveCounter(c);
-                }
-                if let Some(c) = self.gpu_shared_mem.take() {
-                    let _ = PdhRemoveCounter(c);
-                }
-                self.gpu_engine = add_counter(gq, r"\GPU Engine(*)\Utilization Percentage");
-                self.gpu_ded_mem = add_counter(gq, r"\GPU Adapter Memory(*)\Dedicated Usage");
-                self.gpu_shared_mem = add_counter(gq, r"\GPU Adapter Memory(*)\Shared Usage");
-                let _ = PdhCollectQueryData(gq);
             }
-            self.last_gpu_refresh = Instant::now();
+
+            let mut col = Self {
+                perf_query: hq,
+                pi_index,
+                em_index,
+                data_buf: vec![0u8; 20 * 1024],
+                prev_pi: HashMap::new(),
+                prev_em: HashMap::new(),
+                prev_perf_100ns: 0,
+                disks,
+            };
+            // Prime Perflib V2 baselines so the very first caller sample produces rates cleanly.
+            let _ = col.sample();
+            Some(col)
         }
     }
 
     pub fn sample(&mut self) -> PdhSnapshot {
         let mut snap = PdhSnapshot::default();
-        unsafe {
-            if PdhCollectQueryData(self.query) == 0 {
-                snap.cpu_total_pct = (read_double(self.cpu_total) as f32).clamp(0.0, 100.0);
-                snap.cpu_kernel_pct = (read_double(self.cpu_kernel) as f32).clamp(0.0, 100.0);
-                snap.cpu_perf_pct = read_double(self.cpu_perf) as f32;
-                snap.cpu_interrupt_pct = (read_double(self.cpu_interrupt) as f32).clamp(0.0, 100.0);
-                snap.cpu_dpc_pct = (read_double(self.cpu_dpc) as f32).clamp(0.0, 100.0);
-                snap.cpu_c1_pct = (read_double(self.cpu_c1) as f32).clamp(0.0, 100.0);
-                snap.cpu_c2_pct = (read_double(self.cpu_c2) as f32).clamp(0.0, 100.0);
-                snap.cpu_c3_pct = (read_double(self.cpu_c3) as f32).clamp(0.0, 100.0);
-                snap.cpu_interrupts_per_sec = read_double(self.cpu_int_rate).max(0.0);
+        self.sample_perflib(&mut snap);
+        self.sample_disks(&mut snap);
+        snap
+    }
 
-                // Sort logical processors numerically by (socket, core).
-                let mut cores: Vec<((u32, u32), f32)> = Vec::new();
-                for (name, val) in read_array(self.cpu_cores, &mut self.byte_buf) {
-                    if let Some(key) = parse_core_key(&name) {
-                        cores.push((key, (val as f32).clamp(0.0, 100.0)));
-                    }
-                }
-                cores.sort_by_key(|(k, _)| *k);
-                snap.cores_pct = cores.into_iter().map(|(_, v)| v).collect();
+    fn sample_disks(&mut self, snap: &mut PdhSnapshot) {
+        let now = Instant::now();
+        snap.disks.reserve(self.disks.len());
+        for d in &mut self.disks {
+            let Some(cur) = read_disk_perf(d.handle) else {
+                continue;
+            };
+            let wall_100ns = now
+                .duration_since(d.prev_at)
+                .as_nanos()
+                .max(1_000_000) as f64
+                / 100.0;
+            d.prev_at = now;
 
-                let mut mhz_list: Vec<((u32, u32), u32)> = Vec::new();
-                for (name, val) in read_array(self.cpu_cores_mhz, &mut self.byte_buf) {
-                    if let Some(key) = parse_core_key(&name) {
-                        mhz_list.push((key, val.max(0.0).round() as u32));
-                    }
-                }
-                mhz_list.sort_by_key(|(k, _)| *k);
-                snap.cores_mhz = mhz_list.into_iter().map(|(_, v)| v).collect();
+            if let Some(prev) = d.prev {
+                let dt_100ns = (cur.query_time - prev.query_time) as f64;
+                let span = if dt_100ns > 1_000.0 { dt_100ns } else { wall_100ns };
+                let dt_sec = (span / 10_000_000.0).max(0.001);
 
-                let mut parked_list: Vec<((u32, u32), bool)> = Vec::new();
-                for (name, val) in read_array(self.cpu_cores_parked, &mut self.byte_buf) {
-                    if let Some(key) = parse_core_key(&name) {
-                        parked_list.push((key, val > 0.5));
-                    }
-                }
-                parked_list.sort_by_key(|(k, _)| *k);
-                snap.cores_parked = parked_list.into_iter().map(|(_, v)| v).collect();
+                let d_read = (cur.bytes_read - prev.bytes_read).max(0) as f64;
+                let d_write = (cur.bytes_written - prev.bytes_written).max(0) as f64;
+                let d_rt = (cur.read_time - prev.read_time).max(0) as f64;
+                let d_wt = (cur.write_time - prev.write_time).max(0) as f64;
+                let d_idle = (cur.idle_time - prev.idle_time).max(0) as f64;
+                let d_rc = cur.read_count.wrapping_sub(prev.read_count) as f64;
+                let d_wc = cur.write_count.wrapping_sub(prev.write_count) as f64;
+                let ops = d_rc + d_wc;
 
-                // RAPL Energy Meter (Windows reports milliwatts -> divide by 1000 for Watts!)
-                let mut core_pwrs: Vec<(u32, String, f32)> = Vec::new();
-                for (name, val) in read_array(self.energy_power, &mut self.byte_buf) {
-                    if val <= 0.0 || name.eq_ignore_ascii_case("_Total") {
-                        continue;
-                    }
-                    let lower = name.to_lowercase();
-                    let watts = (val / 1000.0) as f32;
-                    if lower.contains("_pkg") {
-                        snap.cpu_package_power_w = Some(watts);
-                    } else if let Some(pos) = lower.find("_core") {
-                        let rest = &lower[pos + 5..];
-                        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if let Ok(cidx) = digits.parse::<u32>() {
-                            core_pwrs.push((cidx, format!("Core {}", cidx), watts));
-                        }
-                    }
-                }
-                core_pwrs.sort_by_key(|(idx, _, _)| *idx);
-                snap.cpu_core_powers_w = core_pwrs.into_iter().map(|(_, lbl, w)| (lbl, w)).collect();
-
-                // Aggregate PhysicalDisk metrics by leading integer disk index.
-                let mut disks: BTreeMap<u32, DiskSample> = BTreeMap::new();
-                for (name, val) in read_array(self.disk_time, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).active_pct = (val as f32).clamp(0.0, 100.0);
-                    }
-                }
-                for (name, val) in read_array(self.disk_read_bps, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).read_bps = val.max(0.0);
-                    }
-                }
-                for (name, val) in read_array(self.disk_write_bps, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).write_bps = val.max(0.0);
-                    }
-                }
-                for (name, val) in read_array(self.disk_read_iops, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).read_iops = val.max(0.0);
-                    }
-                }
-                for (name, val) in read_array(self.disk_write_iops, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).write_iops = val.max(0.0);
-                    }
-                }
-                for (name, val) in read_array(self.disk_avg_sec, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).avg_response_ms = (val * 1000.0).max(0.0) as f32;
-                    }
-                }
-                for (name, val) in read_array(self.disk_queue, &mut self.byte_buf) {
-                    if let Some(idx) = parse_disk_index(&name) {
-                        disks.entry(idx).or_insert_with(|| DiskSample {
-                            index: idx,
-                            ..Default::default()
-                        }).queue_length = val.max(0.0) as f32;
-                    }
-                }
-                snap.disks = disks.into_values().collect();
-            }
-
-            if self.last_gpu_refresh.elapsed() >= Duration::from_secs(5) {
-                self.refresh_gpu_counters();
-            }
-            if let Some(gq) = self.gpu_query {
-                if PdhCollectQueryData(gq) == 0 {
-                    if let Some(eng) = self.gpu_engine {
-                        let mut d3d = 0.0f64;
-                        let mut copy = 0.0f64;
-                        let mut vdec = 0.0f64;
-                        let mut venc = 0.0f64;
-                        let mut comp = 0.0f64;
-                        for (name, val) in read_array(eng, &mut self.byte_buf) {
-                            let v = val.max(0.0);
-                            if v <= 0.001 {
-                                continue;
-                            }
-                            if name.contains("engtype_3D") {
-                                d3d += v;
-                            } else if name.contains("engtype_Copy") {
-                                copy += v;
-                            } else if name.contains("engtype_VideoDecode") {
-                                vdec += v;
-                            } else if name.contains("engtype_VideoEncode") {
-                                venc += v;
-                            } else if name.contains("engtype_Compute") {
-                                comp += v;
-                            }
-                        }
-                        snap.gpu_engines = GpuEnginesSample {
-                            d3d_pct: (d3d as f32).clamp(0.0, 100.0),
-                            copy_pct: (copy as f32).clamp(0.0, 100.0),
-                            video_decode_pct: (vdec as f32).clamp(0.0, 100.0),
-                            video_encode_pct: (venc as f32).clamp(0.0, 100.0),
-                            compute_pct: (comp as f32).clamp(0.0, 100.0),
-                        };
-                    }
-                    if let Some(ded) = self.gpu_ded_mem {
-                        let mut max_ded = 0u64;
-                        for (_, val) in read_array(ded, &mut self.byte_buf) {
-                            let b = val.max(0.0) as u64;
-                            if b > max_ded {
-                                max_ded = b;
-                            }
-                        }
-                        snap.gpu_dedicated_used_bytes = max_ded;
-                    }
-                    if let Some(shr) = self.gpu_shared_mem {
-                        let mut max_shr = 0u64;
-                        for (_, val) in read_array(shr, &mut self.byte_buf) {
-                            let b = val.max(0.0) as u64;
-                            if b > max_shr {
-                                max_shr = b;
-                            }
-                        }
-                        snap.gpu_shared_used_bytes = max_shr;
-                    }
+                let active = ((1.0 - (d_idle / span)) * 100.0).clamp(0.0, 100.0) as f32;
+                let avg_ms = if ops > 0.0 {
+                    (((d_rt + d_wt) / ops) / 10_000.0).max(0.0) as f32
                 } else {
-                    self.refresh_gpu_counters();
-                }
+                    0.0
+                };
+                snap.disks.push(DiskSample {
+                    index: d.index,
+                    active_pct: active,
+                    read_bps: d_read / dt_sec,
+                    write_bps: d_write / dt_sec,
+                    read_iops: d_rc / dt_sec,
+                    write_iops: d_wc / dt_sec,
+                    avg_response_ms: avg_ms,
+                    queue_length: cur.queue_depth as f32,
+                    temp_c: None,
+                });
+            }
+            d.prev = Some(cur);
+        }
+    }
+
+    fn sample_perflib(&mut self, snap: &mut PdhSnapshot) {
+        if self.perf_query.is_null() {
+            return;
+        }
+        let mut needed: u32 = 0;
+        let mut rc = unsafe {
+            PerfQueryCounterData(
+                self.perf_query,
+                self.data_buf.as_mut_ptr(),
+                self.data_buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if rc == 8 /* ERROR_NOT_ENOUGH_MEMORY */ || rc == 234 /* ERROR_MORE_DATA */ {
+            if needed > 0 && needed <= 1024 * 1024 {
+                self.data_buf.resize(needed as usize + 2048, 0);
+                rc = unsafe {
+                    PerfQueryCounterData(
+                        self.perf_query,
+                        self.data_buf.as_mut_ptr(),
+                        self.data_buf.len() as u32,
+                        &mut needed,
+                    )
+                };
             }
         }
-        snap
+        if rc != 0 || needed < 48 {
+            return;
+        }
+
+        let buf = &self.data_buf[..(needed as usize).min(self.data_buf.len())];
+        let num_blocks = read_u32(buf, 4);
+        let perf_100ns = read_i64(buf, 16);
+        let dt_100ns = if self.prev_perf_100ns > 0 && perf_100ns > self.prev_perf_100ns {
+            (perf_100ns - self.prev_perf_100ns) as f64
+        } else {
+            0.0
+        };
+        let dt_sec = dt_100ns / 10_000_000.0;
+        self.prev_perf_100ns = perf_100ns;
+
+        let mut cores_pct: Vec<((u32, u32), f32)> = Vec::new();
+        let mut cores_mhz: Vec<((u32, u32), u32)> = Vec::new();
+        let mut cores_parked: Vec<((u32, u32), bool)> = Vec::new();
+        let mut core_pwrs: Vec<(u32, String, f32)> = Vec::new();
+
+        let _ = self.pi_index;
+        let _ = self.em_index;
+        let mut off = 48usize; // sizeof(PERF_DATA_HEADER)
+        for _b in 0..num_blocks {
+            if off + 16 > buf.len() {
+                break;
+            }
+            let status = read_u32(buf, off);
+            let btype = read_u32(buf, off + 4);
+            let bsz = read_u32(buf, off + 8) as usize;
+            if bsz < 16 || off + bsz > buf.len() {
+                break;
+            }
+            if status == 0 && btype == PERF_COUNTERSET {
+                let mc_off = off + 16;
+                if mc_off + 8 > off + bsz {
+                    off += bsz;
+                    continue;
+                }
+                let mc_sz = read_u32(buf, mc_off) as usize;
+                let n_counters = read_u32(buf, mc_off + 4) as usize;
+                if mc_off + mc_sz + 8 > off + bsz || mc_sz < 8 + n_counters * 4 {
+                    off += bsz;
+                    continue;
+                }
+                let mi_off = mc_off + mc_sz;
+                let n_inst = read_u32(buf, mi_off + 4) as usize;
+                let mut ip = mi_off + 8;
+
+                let is_pi = n_counters >= 20;
+                let is_em = n_counters == 4;
+
+                for _ in 0..n_inst {
+                    if ip + 8 > off + bsz {
+                        break;
+                    }
+                    let isz = read_u32(buf, ip) as usize;
+                    if isz < 8 || ip + isz > off + bsz {
+                        break;
+                    }
+                    let inst_name = read_utf16_z(buf, ip + 8, isz - 8);
+                    let mut dp = ip + isz;
+
+                    if is_pi {
+                        let mut cur = ProcPrev {
+                            time_100ns: perf_100ns,
+                            ..Default::default()
+                        };
+                        for c in 0..n_counters {
+                            if dp + 8 > off + bsz {
+                                break;
+                            }
+                            let cid = read_u32(buf, mc_off + 8 + c * 4);
+                            let dsz = read_u32(buf, dp) as usize;
+                            let tsz = read_u32(buf, dp + 4) as usize;
+                            if tsz < 8 || dp + tsz > off + bsz {
+                                break;
+                            }
+                            let val_i64 = if dsz >= 8 {
+                                read_i64(buf, dp + 8)
+                            } else if dsz >= 4 {
+                                read_u32(buf, dp + 8) as i64
+                            } else {
+                                0
+                            };
+                            match cid {
+                                0 => cur.proc_time = val_i64,
+                                2 => cur.priv_time = val_i64,
+                                3 => cur.interrupts = val_i64 as u64,
+                                4 => cur.dpc_time = val_i64,
+                                5 => cur.int_time = val_i64,
+                                9 => cur.c1_time = val_i64,
+                                10 => cur.c2_time = val_i64,
+                                11 => cur.c3_time = val_i64,
+                                16 => cur.parked = val_i64 != 0,
+                                24 => cur.perf_num = val_i64,
+                                25 => cur.perf_base = val_i64,
+                                26 => cur.util_num = val_i64,
+                                27 => cur.util_base = val_i64,
+                                28 => cur.priv_util_num = val_i64,
+                                29 => cur.priv_util_base = val_i64,
+                                33 => cur.actual_freq_num = val_i64,
+                                34 => cur.actual_freq_base = val_i64,
+                                _ => {}
+                            }
+                            dp += tsz;
+                        }
+
+                        if let Some(prev) = self.prev_pi.insert(inst_name.clone(), cur) {
+                            if dt_100ns > 0.0 {
+                                let d_util_b = (cur.util_base as u32).wrapping_sub(prev.util_base as u32) as f64;
+                                let util_pct = if d_util_b > 0.0 {
+                                    (cur.util_num.wrapping_sub(prev.util_num) as f64 / d_util_b)
+                                        .clamp(0.0, 100.0) as f32
+                                } else {
+                                    ((1.0 - cur.proc_time.wrapping_sub(prev.proc_time) as f64 / dt_100ns)
+                                        * 100.0)
+                                        .clamp(0.0, 100.0) as f32
+                                };
+
+                                let d_freq_b = (cur.actual_freq_base as u32)
+                                    .wrapping_sub(prev.actual_freq_base as u32) as f64;
+                                let mhz = if d_freq_b > 0.0 {
+                                    (cur.actual_freq_num.wrapping_sub(prev.actual_freq_num) as f64 / d_freq_b)
+                                        .max(0.0)
+                                        .round() as u32
+                                } else {
+                                    0
+                                };
+
+                                if inst_name.eq_ignore_ascii_case("_Total") {
+                                    snap.cpu_total_pct = util_pct;
+                                    let d_pu_b = (cur.priv_util_base as u32)
+                                        .wrapping_sub(prev.priv_util_base as u32) as f64;
+                                    snap.cpu_kernel_pct = if d_pu_b > 0.0 {
+                                        (cur.priv_util_num.wrapping_sub(prev.priv_util_num) as f64 / d_pu_b)
+                                            .clamp(0.0, 100.0) as f32
+                                    } else {
+                                        (cur.priv_time.wrapping_sub(prev.priv_time) as f64 / dt_100ns * 100.0)
+                                            .clamp(0.0, 100.0) as f32
+                                    };
+                                    let d_pf_b = (cur.perf_base as u32)
+                                        .wrapping_sub(prev.perf_base as u32) as f64;
+                                    if d_pf_b > 0.0 {
+                                        snap.cpu_perf_pct =
+                                            (cur.perf_num.wrapping_sub(prev.perf_num) as f64 / d_pf_b) as f32;
+                                    }
+                                    snap.cpu_interrupt_pct =
+                                        (cur.int_time.wrapping_sub(prev.int_time) as f64 / dt_100ns * 100.0)
+                                            .clamp(0.0, 100.0) as f32;
+                                    snap.cpu_dpc_pct =
+                                        (cur.dpc_time.wrapping_sub(prev.dpc_time) as f64 / dt_100ns * 100.0)
+                                            .clamp(0.0, 100.0) as f32;
+                                    snap.cpu_c1_pct =
+                                        (cur.c1_time.wrapping_sub(prev.c1_time) as f64 / dt_100ns * 100.0)
+                                            .clamp(0.0, 100.0) as f32;
+                                    snap.cpu_c2_pct =
+                                        (cur.c2_time.wrapping_sub(prev.c2_time) as f64 / dt_100ns * 100.0)
+                                            .clamp(0.0, 100.0) as f32;
+                                    snap.cpu_c3_pct =
+                                        (cur.c3_time.wrapping_sub(prev.c3_time) as f64 / dt_100ns * 100.0)
+                                            .clamp(0.0, 100.0) as f32;
+                                    if dt_sec > 0.0 {
+                                        snap.cpu_interrupts_per_sec =
+                                            (cur.interrupts.wrapping_sub(prev.interrupts) as f64 / dt_sec)
+                                                .max(0.0);
+                                    }
+                                } else if let Some(key) = parse_core_key(&inst_name) {
+                                    cores_pct.push((key, util_pct));
+                                    cores_mhz.push((key, mhz));
+                                    cores_parked.push((key, cur.parked));
+                                }
+                            }
+                        }
+                    } else if is_em {
+                        let mut cur = EnergyPrev::default();
+                        for c in 0..n_counters {
+                            if dp + 8 > off + bsz {
+                                break;
+                            }
+                            let cid = read_u32(buf, mc_off + 8 + c * 4);
+                            let dsz = read_u32(buf, dp) as usize;
+                            let tsz = read_u32(buf, dp + 4) as usize;
+                            if tsz < 8 || dp + tsz > off + bsz {
+                                break;
+                            }
+                            let val_u64 = if dsz >= 8 {
+                                read_u64(buf, dp + 8)
+                            } else if dsz >= 4 {
+                                read_u32(buf, dp + 8) as u64
+                            } else {
+                                0
+                            };
+                            match cid {
+                                1 => cur.time_100ns = val_u64,
+                                2 => cur.energy = val_u64,
+                                3 => cur.power_num = val_u64 as i64,
+                                4 => cur.power_base = val_u64 as i64,
+                                _ => {}
+                            }
+                            dp += tsz;
+                        }
+                        if let Some(prev) = self.prev_em.insert(inst_name.clone(), cur) {
+                            let d_pb = cur.power_base.wrapping_sub(prev.power_base) as f64;
+                            let mw = if d_pb > 0.0 {
+                                cur.power_num.wrapping_sub(prev.power_num) as f64 / d_pb
+                            } else {
+                                let d_t = cur.time_100ns.wrapping_sub(prev.time_100ns) as f64;
+                                if d_t > 0.0 {
+                                    cur.energy.wrapping_sub(prev.energy) as f64 / d_t / 100.0
+                                } else {
+                                    0.0
+                                }
+                            };
+                            let watts = (mw / 1000.0) as f32;
+                            if watts > 0.0 && watts < 2000.0 {
+                                let lower = inst_name.to_ascii_lowercase();
+                                if lower.contains("_pkg") {
+                                    snap.cpu_package_power_w = Some(watts);
+                                } else if let Some(pos) = lower.find("_core") {
+                                    let rest = &lower[pos + 5..];
+                                    let digits: String =
+                                        rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                                    if let Ok(cidx) = digits.parse::<u32>() {
+                                        core_pwrs.push((cidx, format!("Core {}", cidx), watts));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for _ in 0..n_counters {
+                            if dp + 8 > off + bsz {
+                                break;
+                            }
+                            let tsz = read_u32(buf, dp + 4) as usize;
+                            if tsz < 8 {
+                                break;
+                            }
+                            dp += tsz;
+                        }
+                    }
+                    ip = dp;
+                }
+            }
+            off += bsz;
+        }
+
+        cores_pct.sort_by_key(|(k, _)| *k);
+        cores_mhz.sort_by_key(|(k, _)| *k);
+        cores_parked.sort_by_key(|(k, _)| *k);
+        core_pwrs.sort_by_key(|(idx, _, _)| *idx);
+        snap.cores_pct = cores_pct.into_iter().map(|(_, v)| v).collect();
+        snap.cores_mhz = cores_mhz.into_iter().map(|(_, v)| v).collect();
+        snap.cores_parked = cores_parked.into_iter().map(|(_, v)| v).collect();
+        snap.cpu_core_powers_w = core_pwrs.into_iter().map(|(_, lbl, w)| (lbl, w)).collect();
     }
 }
 
 impl Drop for PdhCollector {
     fn drop(&mut self) {
         unsafe {
-            if self.query != 0 {
-                let _ = PdhCloseQuery(self.query);
-            }
-            if let Some(gq) = self.gpu_query {
-                let _ = PdhCloseQuery(gq);
+            if !self.perf_query.is_null() {
+                let _ = PerfCloseQueryHandle(self.perf_query);
+                self.perf_query = std::ptr::null_mut();
             }
         }
     }

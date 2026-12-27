@@ -73,7 +73,8 @@ thread_local! {
 
 fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
-    let mut cmd = Command::new(exe);
+    let ui_exe = exe.with_file_name("winperfwidget-ui.exe");
+    let mut cmd = Command::new(ui_exe);
     cmd.arg("--ui").arg(mode);
     if let Some(t) = tab {
         cmd.arg("--tab").arg(t);
@@ -392,32 +393,48 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
         config.telemetry.poll_interval_ms.max(250),
     ));
     let paused_shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let nvml_shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        config.telemetry.always_on_nvml,
+    ));
     let interval_thr = interval_shared.clone();
     let paused_thr = paused_shared.clone();
+    let nvml_thr = nvml_shared.clone();
+    let init_nvml = config.telemetry.always_on_nvml;
 
-    thread::spawn(move || {
-        let mut collector = TelemetryCollector::new();
-        let _ = inv_tx.send(collector.inventory().clone());
-        // Prime PDH rate counters
-        thread::sleep(Duration::from_millis(250));
-        loop {
-            let start = Instant::now();
-            if !paused_thr.load(std::sync::atomic::Ordering::Relaxed) {
-                let s = collector.sample();
-                if sample_tx.send(s).is_err() {
-                    break;
+    let _ = thread::Builder::new()
+        .name("wpw-telem".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut collector = TelemetryCollector::new(init_nvml);
+            let _ = inv_tx.send(collector.inventory().clone());
+            // Prime PDH rate counters
+            thread::sleep(Duration::from_millis(250));
+            loop {
+                let start = Instant::now();
+                collector.set_always_on_nvml(nvml_thr.load(std::sync::atomic::Ordering::Relaxed));
+                if !paused_thr.load(std::sync::atomic::Ordering::Relaxed) {
+                    let s = collector.sample();
+                    if sample_tx.send(s).is_err() {
+                        break;
+                    }
+                }
+                let target_ms = interval_thr.load(std::sync::atomic::Ordering::Relaxed).max(250);
+                let elapsed = start.elapsed();
+                let target = Duration::from_millis(target_ms as u64);
+                if elapsed < target {
+                    thread::sleep(target - elapsed);
                 }
             }
-            let target_ms = interval_thr.load(std::sync::atomic::Ordering::Relaxed).max(250);
-            let elapsed = start.elapsed();
-            let target = Duration::from_millis(target_ms as u64);
-            if elapsed < target {
-                thread::sleep(target - elapsed);
-            }
-        }
-    });
+        });
 
     let inventory = inv_rx.recv().unwrap_or_default();
+    // Coalesce startup allocations cleanly and return any full unused heap pages to Windows.
+    unsafe {
+        let heap = windows::Win32::System::Memory::GetProcessHeap();
+        if let Ok(h) = heap {
+            let _ = windows::Win32::System::Memory::HeapCompact(h, windows::Win32::System::Memory::HEAP_FLAGS(0));
+        }
+    }
     pill.render(&config, None, &monitors);
     pill.set_visible(config.pill.enabled);
 
@@ -564,6 +581,10 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                             }
                             interval_shared.store(
                                 st.config.telemetry.poll_interval_ms.max(250),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            nvml_shared.store(
+                                st.config.telemetry.always_on_nvml,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
                             let _ = save_config_to(&data_dir, &st.config);

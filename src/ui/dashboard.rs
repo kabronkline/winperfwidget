@@ -94,6 +94,7 @@ pub struct DashboardApp {
     req_seq: u64,
     last_query_at: Instant,
     smoke_exit_at: Option<Instant>,
+    nvml: Option<crate::telemetry::nvml::NvmlReader>,
 }
 
 impl DashboardApp {
@@ -109,6 +110,7 @@ impl DashboardApp {
                 0,
             )
         };
+        let nvml = crate::telemetry::nvml::NvmlReader::try_new();
         Self {
             client,
             inventory: HardwareInventory::default(),
@@ -145,6 +147,7 @@ impl DashboardApp {
             req_seq: 1,
             last_query_at: Instant::now() - Duration::from_secs(10),
             smoke_exit_at: smoke_secs.map(|s| Instant::now() + Duration::from_secs(s)),
+            nvml,
         }
     }
 
@@ -212,7 +215,9 @@ impl DashboardApp {
                     paused,
                     ..
                 } => {
-                    self.inventory = *inventory;
+                    let mut inv = *inventory;
+                    crate::ui::enrich_inventory_with_nvml(self.nvml.as_ref(), &mut inv);
+                    self.inventory = inv;
                     self.cpu_view_mode = config.charts.cpu_default_view;
                     self.cpu_show_kernel = config.charts.show_kernel_times;
                     self.cpu_grid_cols = config.charts.cpu_grid_cols;
@@ -220,13 +225,15 @@ impl DashboardApp {
                     self.monitors = monitors;
                     self.recent_spikes = recent_spikes;
                     self.paused = paused;
-                    if let Some(s) = latest {
+                    if let Some(mut s) = latest {
+                        crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
                         self.live_history.push_back(HistoryPoint::from_sample(&s));
                         self.latest = Some(*s);
                     }
                     self.request_history();
                 }
-                ServerMsg::Sample(s) => {
+                ServerMsg::Sample(mut s) => {
+                    crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
                     let pt = HistoryPoint::from_sample(&s);
                     self.live_history.push_back(pt.clone());
                     while self.live_history.len() > 60 {
