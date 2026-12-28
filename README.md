@@ -85,7 +85,7 @@ WinPerfWidget is distributed exclusively through the **Microsoft Store** for fre
 - **Store Page:** [https://apps.microsoft.com/detail/9PGWNKCT78K6](https://apps.microsoft.com/detail/9PGWNKCT78K6)
 - **Store Deep Link:** `ms-windows-store://pdp/?productid=9PGWNKCT78K6`
 
-> **Status:** `v1.0.0` is currently **In certification** on the Microsoft Store and will go live automatically once approved.
+> **Status:** `v1.0.1` is currently **In certification** on the Microsoft Store and will go live automatically once approved.
 
 ### Build From Source
 
