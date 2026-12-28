@@ -95,7 +95,7 @@ pub fn enrich_sample_with_nvml(nvml: Option<&NvmlReader>, sample: &mut Telemetry
 }
 
 pub fn run_flyout_ui(smoke_secs: Option<u64>) {
-    let client = match PipeClient::connect("flyout") {
+    let client = match PipeClient::connect("flyout", 10) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -179,7 +179,7 @@ pub fn run_flyout_ui(smoke_secs: Option<u64>) {
 }
 
 pub fn run_dashboard_ui(initial_tab: Option<String>, smoke_secs: Option<u64>) {
-    let client = match PipeClient::connect("dashboard") {
+    let client = match PipeClient::connect("dashboard", 10) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -205,6 +205,9 @@ pub fn run_dashboard_ui(initial_tab: Option<String>, smoke_secs: Option<u64>) {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             client.set_waker(move || ctx.request_repaint());
+            // The background process that starts this one is not allowed to bring it to the front, for
+            // example after a click on the widget.
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             Ok(Box::new(dashboard::DashboardApp::new(
                 client,
                 initial_tab,

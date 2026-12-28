@@ -277,6 +277,9 @@ impl DashboardApp {
                     } else {
                         self.active_tab = ActiveTab::from_slug(&slug);
                     }
+                    // The request comes from elsewhere, so this window may be covered or minimized.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 ServerMsg::CloseFlyout => {}
             }

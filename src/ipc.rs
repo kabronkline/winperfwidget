@@ -168,8 +168,15 @@ unsafe fn pump_lines(
         let mut n = 0u32;
         let mut healthy = true;
         while healthy {
-            while let Ok(line) = outgoing.try_recv() {
-                healthy = healthy && write_line(h, &line, &write_done);
+            loop {
+                match outgoing.try_recv() {
+                    Ok(line) => healthy = healthy && write_line(h, &line, &write_done),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        healthy = false;
+                        break;
+                    }
+                }
             }
             if !healthy {
                 break;
@@ -314,7 +321,7 @@ pub fn send_reply(tx: &LineSender, msg: &ServerMsg) {
 
 type Waker = Box<dyn Fn() + Send + Sync>;
 
-/// Client connection used by Flyout and Dashboard UI processes.
+/// Client connection used by the flyout, the dashboard and the widget.
 pub struct PipeClient {
     tx: LineSender,
     rx: Receiver<ServerMsg>,
@@ -322,10 +329,11 @@ pub struct PipeClient {
 }
 
 impl PipeClient {
-    pub fn connect(role: &str) -> Result<Self, String> {
+    /// Tries up to `attempts` times, about 60 ms apart.
+    pub fn connect(role: &str, attempts: u32) -> Result<Self, String> {
         let mut last_err = String::new();
         let mut raw_h = 0usize;
-        for _ in 0..10 {
+        for _ in 0..attempts {
             unsafe {
                 let res = CreateFileW(
                     w!(r"\\.\pipe\WinPerfWidget_v1"),
@@ -405,6 +413,15 @@ impl PipeClient {
         }
     }
 
+    /// Ends the connection now. A client that is only dropped ends it with the next message.
+    pub fn close(self) {
+        let LineSender { tx, queued } = self.tx;
+        drop(tx);
+        unsafe {
+            let _ = SetEvent(queued.0);
+        }
+    }
+
     /// `Disconnected` means that the pipe has ended, which happens when the background process ends.
     /// Messages that arrived before that are returned first.
     pub fn try_recv(&self) -> Result<ServerMsg, TryRecvError> {
@@ -458,8 +475,8 @@ mod tests {
     use windows::core::PCWSTR;
 
     /// Both ends of a pipe with its own name, so that a running app cannot get in the way.
-    fn pipe_pair() -> (HANDLE, HANDLE) {
-        let name = format!("\\\\.\\pipe\\WinPerfWidget_test_{}\0", std::process::id());
+    fn pipe_pair(test: &str) -> (HANDLE, HANDLE) {
+        let name = format!("\\\\.\\pipe\\WinPerfWidget_test_{test}_{}\0", std::process::id());
         let name: Vec<u16> = name.encode_utf16().collect();
         let name = PCWSTR(name.as_ptr());
         unsafe {
@@ -480,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_client_reports_the_end_of_the_pipe() {
-        let (server, pipe) = pipe_pair();
+        let (server, pipe) = pipe_pair("end");
         let client = PipeClient::start(pipe.0 as usize).unwrap();
         let (woken, wakes) = mpsc::channel();
         client.set_waker(move || {
@@ -501,5 +518,23 @@ mod tests {
         }
         assert!(matches!(client.try_recv(), Ok(ServerMsg::CloseFlyout)));
         assert!(matches!(client.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn test_client_can_end_the_connection() {
+        let (server, pipe) = pipe_pair("close");
+        let client = PipeClient::start(pipe.0 as usize).unwrap();
+        let (ended, end) = mpsc::channel();
+        let server = server.0 as usize;
+        thread::spawn(move || unsafe {
+            let server = HANDLE(server as _);
+            let mut n = 0u32;
+            while ReadFile(server, Some(&mut [0; 64]), Some(&mut n), None).is_ok() {}
+            let _ = CloseHandle(server);
+            let _ = ended.send(());
+        });
+        assert!(end.recv_timeout(Duration::from_millis(100)).is_err(), "a quiet client stays connected");
+        client.close();
+        end.recv_timeout(Duration::from_secs(10)).expect("the connection did not end");
     }
 }
