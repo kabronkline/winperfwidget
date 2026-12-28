@@ -4,7 +4,7 @@ pub mod tray;
 
 use crate::config::{
     app_data_dir, load_config_from, save_config_to, AlertRule, AlertsConfig, AppConfig, PillAnchor,
-    PillClickAction,
+    PillClickAction, TempUnit,
 };
 use crate::format::format_temp;
 use crate::history::{HistoryStore, SPIKE_COOLDOWN_MS};
@@ -16,7 +16,7 @@ use dwm::enumerate_monitors;
 use pill::PillWindow;
 use std::cell::RefCell;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,11 +29,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetCoalescableTimer, SetForegroundWindow,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DestroyMenu, DispatchMessageW,
+    GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
     SetTimer, KillTimer,
     TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP, WM_TIMER, WM_LBUTTONDOWN, WNDCLASSEXW,
 };
@@ -80,6 +81,8 @@ struct DaemonState {
 }
 
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Number of the message that Explorer broadcasts when it has created the taskbar.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn wake_ui() {
     let h = WAKE_HWND.load(Ordering::Acquire);
@@ -143,6 +146,28 @@ fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
     cmd.spawn().ok()
 }
 
+/// Text for the tray tooltip: the latest reading, or a placeholder until there is one.
+fn tray_tooltip(latest: Option<&TelemetrySample>, unit: TempUnit) -> String {
+    let Some(sample) = latest else {
+        return "WinPerfWidget — Starting...".to_string();
+    };
+    let gpu_part = sample
+        .gpus
+        .first()
+        .map(|g| {
+            let temp = g
+                .temp_c
+                .map(|t| format!(" {}", format_temp(t, unit)))
+                .unwrap_or_default();
+            format!(" | GPU {:.0}%{}", g.util_pct, temp)
+        })
+        .unwrap_or_default();
+    format!(
+        "WinPerfWidget — CPU {:.0}% | RAM {:.0}%{}",
+        sample.cpu.total_pct, sample.memory.used_pct, gpu_part
+    )
+}
+
 impl DaemonState {
     /// The shell reports mouse moves over the tray icon, so the text is only built when it can be seen.
     fn refresh_tooltip(&mut self) {
@@ -151,21 +176,15 @@ impl DaemonState {
             return;
         }
         self.tip_ts = sample.ts;
-        let gpu_part = sample
-            .gpus
-            .first()
-            .map(|g| {
-                let temp = g
-                    .temp_c
-                    .map(|t| format!(" {}", format_temp(t, self.config.telemetry.temp_unit)))
-                    .unwrap_or_default();
-                format!(" | GPU {:.0}%{}", g.util_pct, temp)
-            })
-            .unwrap_or_default();
-        self.tray.update_tooltip(&format!(
-            "WinPerfWidget — CPU {:.0}% | RAM {:.0}%{}",
-            sample.cpu.total_pct, sample.memory.used_pct, gpu_part
-        ));
+        self.tray.update_tooltip(&tray_tooltip(Some(sample), self.config.telemetry.temp_unit));
+    }
+
+    /// Explorer forgets every tray icon when it restarts. The icon returns with the latest reading,
+    /// because while telemetry is paused no newer sample comes to replace a placeholder.
+    fn restore_tray_icon(&mut self) {
+        let tip = tray_tooltip(self.latest.as_ref(), self.config.telemetry.temp_unit);
+        self.tray.add(&tip);
+        self.tip_ts = self.latest.as_ref().map_or(0, |s| s.ts);
     }
 
     fn reap_children(&mut self) {
@@ -419,6 +438,12 @@ unsafe extern "system" fn pill_wndproc(
             PostQuitMessage(0);
             LRESULT(0)
         }
+        _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            with_state(|st| {
+                st.restore_tray_icon();
+            });
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -434,6 +459,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     // Register Win32 class
     let class_name = w!("WinPerfWidgetPillClass");
     unsafe {
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -448,7 +474,13 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
 
     let mut pill = PillWindow::new(class_name.as_ptr()).expect("Failed to create taskbar pill");
     WAKE_HWND.store(pill.hwnd.0 as isize, Ordering::Release);
-    let tray = TrayIcon::new(pill.hwnd);
+    unsafe {
+        // Shell_NotifyIconW lets this message through to an elevated app by itself, but not while
+        // there is no taskbar yet.
+        let msg = TASKBAR_CREATED.load(Ordering::Relaxed);
+        let _ = ChangeWindowMessageFilterEx(pill.hwnd, msg, MSGFLT_ALLOW, None);
+    }
+    let tray = TrayIcon::new(pill.hwnd, &tray_tooltip(None, config.telemetry.temp_unit));
 
     // Start telemetry collector on background thread so Win32 UI stays 100% instant
     let (sample_tx, sample_rx): (_, Receiver<TelemetrySample>) = mpsc::channel();
@@ -696,4 +728,26 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     }
 
     let _ = HistoryRange::M1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::GpuSample;
+
+    #[test]
+    fn test_tray_tooltip() {
+        assert_eq!(tray_tooltip(None, TempUnit::Celsius), "WinPerfWidget — Starting...");
+
+        let mut s = TelemetrySample::default();
+        s.cpu.total_pct = 12.4;
+        s.memory.used_pct = 40.0;
+        assert_eq!(tray_tooltip(Some(&s), TempUnit::Celsius), "WinPerfWidget — CPU 12% | RAM 40%");
+
+        s.gpus.push(GpuSample { util_pct: 7.0, temp_c: Some(50.0), ..Default::default() });
+        assert_eq!(
+            tray_tooltip(Some(&s), TempUnit::Fahrenheit),
+            "WinPerfWidget — CPU 12% | RAM 40% | GPU 7% 122°F"
+        );
+    }
 }

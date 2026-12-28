@@ -9,7 +9,18 @@ use crate::ipc::{PipeClient, ServerMsg};
 use crate::model::{HardwareInventory, TelemetrySample};
 use crate::telemetry::nvml::NvmlReader;
 use crate::win32::dwm::{apply_win11_window_style, enumerate_monitors};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
+
+/// Returns the next message from the background process. Closes the window once that process has
+/// ended, because it can show nothing new after that.
+pub fn next_message(client: &PipeClient, ctx: &egui::Context) -> Option<ServerMsg> {
+    let msg = client.try_recv();
+    if matches!(msg, Err(TryRecvError::Disconnected)) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    msg.ok()
+}
 
 /// Enriches inventory GPU entries with live NVML driver/VRAM metadata inside the ephemeral UI process.
 pub fn enrich_inventory_with_nvml(nvml: Option<&NvmlReader>, inv: &mut HardwareInventory) {
@@ -97,7 +108,11 @@ pub fn run_flyout_ui(smoke_secs: Option<u64>) {
     let mut buffered_init: Option<ServerMsg> = None;
 
     while Instant::now() < deadline {
-        if let Some(msg) = client.try_recv() {
+        let received = client.try_recv();
+        if matches!(received, Err(TryRecvError::Disconnected)) {
+            return;
+        }
+        if let Ok(msg) = received {
             if let ServerMsg::Init {
                 config,
                 pill_rect: pr,

@@ -203,8 +203,8 @@ impl DashboardApp {
         self.request_history();
     }
 
-    fn drain_ipc(&mut self) {
-        while let Some(msg) = self.client.try_recv() {
+    fn drain_ipc(&mut self, ctx: &egui::Context) {
+        while let Some(msg) = crate::ui::next_message(&self.client, ctx) {
             match msg {
                 ServerMsg::Init {
                     inventory,
@@ -290,7 +290,7 @@ impl DashboardApp {
 
 impl eframe::App for DashboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_ipc();
+        self.drain_ipc(ctx);
 
         // Keyboard shortcuts (ignored while typing inside text inputs)
         if !ctx.wants_keyboard_input() {

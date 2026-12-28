@@ -2,6 +2,11 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [Unreleased]
+### Fixed
+- **Tray icon after an Explorer restart:** the icon comes back when Explorer crashes or restarts. It also appears when the app was started before the taskbar was there.
+- **Windows left open after quitting:** the dashboard and the flyout close when the background process ends. Before, they stayed open without live data.
+
 ## [1.0.1] — 2026-12-27
 ### Fixed
 - **Taskbar pill missing at launch:** the pill now appears as soon as the app starts. Before, it stayed hidden until it was switched off and on again.

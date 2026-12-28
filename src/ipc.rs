@@ -3,7 +3,7 @@ use crate::model::{
     HardwareInventory, HistoryQueryResult, HistoryRange, MonitorInfo, SpikeEvent, TelemetrySample,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use windows::core::w;
@@ -353,6 +353,13 @@ impl PipeClient {
             return Err(format!("Failed to connect to WinPerfWidget daemon: {}", last_err));
         }
 
+        let client = Self::start(raw_h)?;
+        client.send(ClientMsg::Hello { role: role.to_string() });
+        Ok(client)
+    }
+
+    /// Starts the thread that serves the pipe with the raw handle `raw_h` and closes it at the end.
+    fn start(raw_h: usize) -> Result<Self, String> {
         let (tx, outgoing, queued) = LineSender::channel().ok_or("Failed to create an event")?;
         let (in_tx, rx) = mpsc::channel::<ServerMsg>();
         let waker: Arc<OnceLock<Waker>> = Arc::default();
@@ -363,26 +370,30 @@ impl PipeClient {
             .stack_size(256 * 1024)
             .spawn(move || unsafe {
                 let h = HANDLE(raw_h as *mut _);
+                let wake = || {
+                    if let Some(wake) = waker_thr.get() {
+                        wake();
+                    }
+                };
                 pump_lines(h, &outgoing, &queued, 64 * 1024, |line| {
                     let Ok(msg) = serde_json::from_str::<ServerMsg>(line) else {
                         return true;
                     };
                     let open = in_tx.send(msg).is_ok();
-                    if let Some(wake) = waker_thr.get() {
-                        wake();
-                    }
+                    wake();
                     open
                 });
                 let _ = CloseHandle(h);
+                // Closes the channel first; otherwise the window could wake up and still see it open.
+                drop(in_tx);
+                wake();
             });
 
-        let client = Self { tx, rx, waker };
-        client.send(ClientMsg::Hello { role: role.to_string() });
-        Ok(client)
+        Ok(Self { tx, rx, waker })
     }
 
-    /// `wake` runs on the pipe thread after each message, so the window can repaint when data
-    /// arrives instead of polling for it.
+    /// `wake` runs on the pipe thread after each message and once more when the pipe has ended, so
+    /// the window can repaint when something changes instead of polling for it.
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.waker.set(Box::new(wake));
     }
@@ -394,8 +405,10 @@ impl PipeClient {
         }
     }
 
-    pub fn try_recv(&self) -> Option<ServerMsg> {
-        self.rx.try_recv().ok()
+    /// `Disconnected` means that the pipe has ended, which happens when the background process ends.
+    /// Messages that arrived before that are returned first.
+    pub fn try_recv(&self) -> Result<ServerMsg, TryRecvError> {
+        self.rx.try_recv()
     }
 }
 
@@ -435,5 +448,58 @@ pub fn try_send_oneshot(msg: ClientMsg) -> bool {
         thread::sleep(std::time::Duration::from_millis(25));
         let _ = CloseHandle(h);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use windows::core::PCWSTR;
+
+    /// Both ends of a pipe with its own name, so that a running app cannot get in the way.
+    fn pipe_pair() -> (HANDLE, HANDLE) {
+        let name = format!("\\\\.\\pipe\\WinPerfWidget_test_{}\0", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let name = PCWSTR(name.as_ptr());
+        unsafe {
+            let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+            let server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, mode, 1, 4096, 4096, 0, None);
+            let client = CreateFileW(
+                name,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                HANDLE::default(),
+            );
+            (server, client.expect("Failed to open the test pipe"))
+        }
+    }
+
+    #[test]
+    fn test_client_reports_the_end_of_the_pipe() {
+        let (server, pipe) = pipe_pair();
+        let client = PipeClient::start(pipe.0 as usize).unwrap();
+        let (woken, wakes) = mpsc::channel();
+        client.set_waker(move || {
+            let _ = woken.send(());
+            // Holds the pipe thread, so that a wake that comes too early is noticed below.
+            thread::sleep(Duration::from_millis(50));
+        });
+        assert!(matches!(client.try_recv(), Err(TryRecvError::Empty)), "a quiet pipe is still open");
+
+        unsafe {
+            let mut n = 0u32;
+            WriteFile(server, Some(b"\"CloseFlyout\"\n"), Some(&mut n), None).unwrap();
+            CloseHandle(server).unwrap();
+        }
+        // One wake for the message and one for the end.
+        for _ in 0..2 {
+            wakes.recv_timeout(Duration::from_secs(10)).expect("the window was not woken");
+        }
+        assert!(matches!(client.try_recv(), Ok(ServerMsg::CloseFlyout)));
+        assert!(matches!(client.try_recv(), Err(TryRecvError::Disconnected)));
     }
 }
