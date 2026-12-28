@@ -329,6 +329,8 @@ pub struct SystemStateSample {
     pub enable_transparency: bool,
     pub shell_color_prevalence: bool,
     pub titlebar_color_prevalence: bool,
+    /// Whether the taskbar shows the Widgets button, which has the weather on it.
+    pub widgets_button: bool,
     pub accent_rgb: [u8; 3],
     pub accent_light_rgb: [u8; 3],
     pub accent_dark_rgb: [u8; 3],
@@ -345,6 +347,7 @@ impl Default for SystemStateSample {
             enable_transparency: true,
             shell_color_prevalence: false,
             titlebar_color_prevalence: false,
+            widgets_button: true,
             accent_rgb: [0, 120, 212],
             accent_light_rgb: [96, 165, 250],
             accent_dark_rgb: [0, 90, 158],

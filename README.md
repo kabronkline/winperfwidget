@@ -103,7 +103,8 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 - To add it, open the board (`Win + W`), choose **Add widgets**, and pin **System performance**. Windows only accepts widgets from installed packages, so it comes with the Microsoft Store version.
 
 ### Taskbar Pill & On-Demand Flyout
-- Translucent **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left, Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
+- **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with adjustable opacity, analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left (next to the Weather button), Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
+- Keeps clear of Start, the Weather button and the tray, and shows fewer readings where room is short.
 - Customizable metric slots (`Sparkline`, `Bars`, `Ring`, `Value`) including CPU %, CPU W, RAM, GPU %, GPU Temp, Disk, and Network.
 - Anchored Fluent **Flyout** with `1m` / `5m` / `15m` / `1h` switcher, Pin toggle, `Esc` dismiss, and clickable cards that jump directly to the full view.
 - Closing the Flyout or Dashboard tears down its child process completely, returning 100% of UI memory to Windows.
