@@ -159,7 +159,7 @@ This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset
 
 ## Architecture
 
-WinPerfWidget compiles into **three lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperfwidget.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**), an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open, and a **~1.07 MB widget provider** (`winperfwidget-widget.exe`) that Windows starts for the Widgets board and that sleeps while its widget is off screen.
+WinPerfWidget compiles into **three lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperfwidget.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**), an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open, and a **~1.14 MB widget provider** (`winperfwidget-widget.exe`) that Windows starts for the Widgets board and that ends a minute after its widget has left the screen.
 
 ```mermaid
 flowchart LR

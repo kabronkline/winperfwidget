@@ -13,6 +13,9 @@ pub const TEMPLATE: &str = include_str!("card.json");
 
 /// How much time the charts show.
 pub const WINDOW_MS: u64 = 60_000;
+/// The charts are interrupted where no reading was taken for this long, for example during a pause. The
+/// longest regular interval is 5 seconds.
+const GAP_MS: u64 = 12_000;
 
 const PROCESSES: usize = 5;
 /// The smallest full scale of the network chart, in bytes per second.
@@ -89,49 +92,52 @@ impl Colors {
 type Series<'a> = (fn(&Point) -> f64, fn(&Colors) -> &str);
 
 /// A chart of the last minute as an SVG picture. Only the first series is filled.
+///
+/// At times the board draws the pictures of a new card slightly later than the rest. So that this is hardly
+/// visible, the background is not part of the picture: the card draws it with the color from [`plate`].
 fn chart(history: &[Point], max: f64, series: &[Series], colors: &Colors) -> String {
-    let frame = series[0].1(colors);
-    // Drawn with 10 units per second. The picture is about twice as large as it is shown, for sharp
-    // lines on displays with a high resolution.
+    // Drawn with 10 units per second. The picture is twice as large as the medium widget shows it, for
+    // sharp lines on displays with a high resolution.
     let mut svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='252' height='84' viewBox='0 0 600 200'>\
-         <path d='M0 50H600M0 100H600M0 150H600M120 0V200M240 0V200M360 0V200M480 0V200' \
-         stroke='{frame}' stroke-opacity='.16' stroke-width='3' fill='none'/>"
+        "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='117' viewBox='0 0 600 270'>\
+         <path d='M0 67H600M0 135H600M0 203H600M120 0V270M240 0V270M360 0V270M480 0V270' \
+         stroke='{}' stroke-opacity='.16' stroke-width='3' fill='none'/>",
+        series[0].1(colors)
     );
     let now = history.last().map_or(0, |p| p.ts);
     for (i, (value, color)) in series.iter().enumerate() {
-        let mut line = String::new();
-        let mut start = 0;
-        let mut last = (0, 0);
-        for (n, p) in history.iter().enumerate() {
+        let at = |p: &Point| {
             let x = 600 - (now.saturating_sub(p.ts).min(WINDOW_MS) / 100) as i64;
-            let y = 196 - (value(p) / max * 192.0).clamp(0.0, 192.0).round() as i64;
-            let _ = match n {
-                0 => write!(line, "M{x} {y}l"),
-                _ => write!(line, "{} {} ", x - last.0, y - last.1),
-            };
-            if n == 0 {
-                start = x;
+            (x, 266 - (value(p) / max * 262.0).clamp(0.0, 262.0).round() as i64)
+        };
+        let (mut line, mut area) = (String::new(), String::new());
+        for part in history.chunk_by(|a, b| b.ts.saturating_sub(a.ts) < GAP_MS).filter(|part| part.len() > 1) {
+            let start = at(&part[0]);
+            let mut last = start;
+            let from = line.len();
+            let _ = write!(line, "M{} {}l", start.0, start.1);
+            for (x, y) in part[1..].iter().map(at) {
+                let _ = write!(line, "{} {} ", x - last.0, y - last.1);
+                last = (x, y);
             }
-            last = (x, y);
-        }
-        if history.len() < 2 {
-            continue;
+            let _ = write!(area, "{}V270H{}Z", &line[from..], start.0);
         }
         let color = color(colors);
         if i == 0 {
-            let _ = write!(svg, "<path d='{line}V200H{start}Z' fill='{color}' fill-opacity='.25'/>");
+            let _ = write!(svg, "<path d='{area}' fill='{color}' fill-opacity='.2'/>");
         }
         let _ = write!(
             svg,
             "<path d='{line}' stroke='{color}' stroke-width='7' stroke-linejoin='round' fill='none'/>"
         );
     }
-    let _ = write!(
-        svg,
-        "<path d='M2 2H598V198H2Z' stroke='{frame}' stroke-opacity='.5' stroke-width='4' fill='none'/></svg>"
-    );
+    svg += "</svg>";
     svg
+}
+
+/// The background of a chart: its color, mostly transparent.
+fn plate(series: &[Series], colors: &Colors) -> String {
+    format!("#20{}", &series[0].1(colors)[1..])
 }
 
 /// The form in which the board takes a picture that is part of the data.
@@ -182,6 +188,8 @@ pub fn data(cfg: &AppConfig, latest: Option<&TelemetrySample>, history: &[Point]
             "color": color,
             "light": picture(&chart(history, max, series, &light)),
             "dark": picture(&chart(history, max, series, &dark)),
+            "lightPlate": plate(series, &light),
+            "darkPlate": plate(series, &dark),
         })
     };
     let percent = |v: f32| format!("{v:.0}%");
@@ -353,13 +361,19 @@ mod tests {
             chart(history, 100.0, &[(|p| p.cpu, |_| "#123456")], &Colors::new(&AppConfig::default(), true))
         };
         // Zero is at the bottom, and a value above the maximum stays inside.
-        let full = draw(&[at(0, 0.0), at(30_000, 50.0), at(60_000, 250.0)]);
-        assert!(full.contains("<path d='M0 196l300 -96 300 -96 ' stroke='#123456'"), "{full}");
-        assert!(full.contains("<path d='M0 196l300 -96 300 -96 V200H0Z' fill='#123456'"), "{full}");
+        let full = draw(&[at(50_000, 0.0), at(55_000, 50.0), at(60_000, 250.0)]);
+        assert!(full.contains("<path d='M500 266l50 -131 50 -131 ' stroke='#123456'"), "{full}");
+        assert!(full.contains("<path d='M500 266l50 -131 50 -131 V270H500Z' fill='#123456'"), "{full}");
         // The newest value is always at the right edge.
-        assert!(draw(&[at(50_000, 0.0), at(60_000, 0.0)]).contains("M500 196l100 0 "));
+        assert!(draw(&[at(50_000, 0.0), at(60_000, 0.0)]).contains("M500 266l100 0 "));
+        // Without readings for a while there is a gap, also in the area below the line.
+        let gap = draw(&[at(0, 0.0), at(5_000, 0.0), at(50_000, 0.0), at(60_000, 0.0)]);
+        assert!(gap.contains("<path d='M0 266l50 0 M500 266l100 0 ' stroke='#123456'"), "{gap}");
+        assert!(gap.contains("<path d='M0 266l50 0 V270H0ZM500 266l100 0 V270H500Z' fill='#123456'"), "{gap}");
+        // The background is the same color, but mostly transparent.
+        assert_eq!(plate(&[(|p| p.cpu, |_| "#123456")], &Colors::new(&AppConfig::default(), true)), "#20123456");
         // A single value makes no line.
-        assert!(!draw(&[at(0, 0.0)]).contains("#123456' stroke-width='7'"));
+        assert!(draw(&[at(0, 0.0)]).contains("<path d='' stroke='#123456'"));
     }
 
     #[test]

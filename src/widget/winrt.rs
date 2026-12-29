@@ -4,10 +4,10 @@
 //! App Runtime, and they never change. Methods that are not called here only keep the others in place.
 
 use std::ffi::c_void;
-use windows::core::{h, Error, Result, GUID, HSTRING};
+use windows::core::{h, Error, Interface, Result, GUID, HSTRING};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows_core::{interface, IUnknown, IUnknown_Vtbl, OutRef, Ref};
+use windows_core::{interface, IUnknown, IUnknown_Vtbl, OutRef, Ref, RuntimeName};
 
 /// Creates the provider when Windows asks for one. (`windows` has this only for calling it, unless
 /// its `implement` feature is on, which makes every build slower.)
@@ -35,6 +35,21 @@ pub unsafe trait IWidgetProvider: IInspectableBase {
     fn on_widget_context_changed(&self, args: Ref<IInspectableBase>) -> Result<()>;
     pub fn activate(&self, context: Ref<IWidgetContext>) -> Result<()>;
     pub fn deactivate(&self, id: Ref<HSTRING>) -> Result<()>;
+}
+
+/// `IWidgetProvider` for `#[implement]`, with its name. Windows asks the provider for it to find out how
+/// to call it from another process, and `#[interface]` leaves it empty.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct NamedWidgetProvider(IWidgetProvider);
+
+unsafe impl Interface for NamedWidgetProvider {
+    type Vtable = <IWidgetProvider as Interface>::Vtable;
+    const IID: GUID = IWidgetProvider::IID;
+}
+
+impl RuntimeName for NamedWidgetProvider {
+    const NAME: &'static str = "Microsoft.Windows.Widgets.Providers.IWidgetProvider";
 }
 
 #[interface("903C518B-40BC-5BC6-88F7-AF9D81C0CDC1")]

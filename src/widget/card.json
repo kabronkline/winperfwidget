@@ -16,13 +16,31 @@
           "horizontalAlignment": "center"
         },
         {
-          "type": "ActionSet",
-          "horizontalAlignment": "center",
-          "actions": [
+          "type": "ColumnSet",
+          "columns": [
             {
-              "type": "Action.Execute",
-              "title": "Resume",
-              "verb": "resume"
+              "type": "Column",
+              "width": "stretch"
+            },
+            {
+              "type": "Column",
+              "width": "auto",
+              "items": [
+                {
+                  "type": "ActionSet",
+                  "actions": [
+                    {
+                      "type": "Action.Execute",
+                      "title": "Resume",
+                      "verb": "resume"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "stretch"
             }
           ]
         }
@@ -40,9 +58,9 @@
           "width": "stretch",
           "spacing": "small",
           "selectAction": {
-            "type": "Action.OpenUrl",
+            "type": "Action.Execute",
             "title": "Open ${name} details",
-            "url": "winperfwidget://tab/${tab}"
+            "verb": "winperfwidget://tab/${tab}"
           },
           "items": [
             {
@@ -63,6 +81,7 @@
             {
               "type": "Image",
               "url": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", light, dark)}",
+              "backgroundColor": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", lightPlate, darkPlate)}",
               "altText": "${name} in the last minute",
               "size": "stretch",
               "spacing": "none"
@@ -87,9 +106,9 @@
               "width": "stretch",
               "spacing": "default",
               "selectAction": {
-                "type": "Action.OpenUrl",
+                "type": "Action.Execute",
                 "title": "Open ${name} details",
-                "url": "winperfwidget://tab/${tab}"
+                "verb": "winperfwidget://tab/${tab}"
               },
               "items": [
                 {
@@ -135,6 +154,7 @@
                 {
                   "type": "Image",
                   "url": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", light, dark)}",
+                  "backgroundColor": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", lightPlate, darkPlate)}",
                   "altText": "${name} in the last minute",
                   "size": "stretch",
                   "spacing": "small"
@@ -154,9 +174,9 @@
               "width": "stretch",
               "spacing": "default",
               "selectAction": {
-                "type": "Action.OpenUrl",
+                "type": "Action.Execute",
                 "title": "Open ${name} details",
-                "url": "winperfwidget://tab/${tab}"
+                "verb": "winperfwidget://tab/${tab}"
               },
               "items": [
                 {
@@ -202,6 +222,7 @@
                 {
                   "type": "Image",
                   "url": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", light, dark)}",
+                  "backgroundColor": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", lightPlate, darkPlate)}",
                   "altText": "${name} in the last minute",
                   "size": "stretch",
                   "spacing": "small"
@@ -217,9 +238,9 @@
       "$when": "${paused == false && $host.widgetSize == \"large\"}",
       "spacing": "medium",
       "selectAction": {
-        "type": "Action.OpenUrl",
+        "type": "Action.Execute",
         "title": "Open process details",
-        "url": "winperfwidget://tab/processes"
+        "verb": "winperfwidget://tab/processes"
       },
       "items": [
         {

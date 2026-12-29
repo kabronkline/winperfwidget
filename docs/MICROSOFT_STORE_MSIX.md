@@ -60,6 +60,16 @@ Outputs:
 powershell -ExecutionPolicy Bypass -File scripts\test-msix-local.ps1
 ```
 
+### Trying the Widget in the Widgets Board (Dev Only)
+With Developer Mode on, Windows installs the unpacked package without a certificate. The other name keeps it apart from the Store version.
+```powershell
+node scripts/build-msix.mjs --skip-build --skip-upload-bundle --identity-name=KabronKline.WinPerfWidget.Dev
+Add-AppxPackage -Register release\msix-stage\AppxManifest.xml
+
+# Pin "System performance" in the board (Win+W, "Add widgets"). When done:
+Get-AppxPackage KabronKline.WinPerfWidget.Dev | Remove-AppxPackage
+```
+
 ---
 
 ## 4. Partner Center Certification Notes (`runFullTrust`)
@@ -74,7 +84,7 @@ Why runFullTrust is required:
 2. It uses standard documented user-mode Windows APIs (PDH, GlobalMemoryStatusEx, GetPerformanceInfo, GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GetIfTable2, GetSystemPowerStatus, and optional nvml.dll) plus read-only local shared-memory bridges (HWiNFO64 / AIDA64) if the user enables them.
 3. No kernel drivers, no global input hooks, no privilege elevation (runs asInvoker), no ads, and zero outbound network requests.
 4. On first launch, the full Performance & History Studio window opens automatically alongside the taskbar pill. StartupTask (WinPerfWidgetStartup) is disabled by default (Enabled="false") so the user explicitly opts in via Windows Startup Apps.
-5. The package has a widget for the Windows 11 Widgets board. Its provider (winperfwidget-widget.exe) is an out-of-process COM server that Windows starts and stops. It takes readings only while the board shows the widget.
+5. The package has a widget for the Windows 11 Widgets board. Its provider (winperfwidget-widget.exe) is an out-of-process COM server that Windows starts for the board. It takes readings only while the board shows the widget, and ends a minute later.
 
 How reviewers can test the app:
 1. Launch WinPerfWidget — the taskbar pill appears and the full Performance & History Studio opens on first launch.

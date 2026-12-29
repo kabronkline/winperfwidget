@@ -2,7 +2,7 @@
 //!
 //! Windows starts this program through COM when the widget is pinned or the board opens, and tells it
 //! which widgets are on screen. Only then does it take readings: from the background process if that
-//! runs, otherwise its own. The rest of the time it sleeps, and it ends when Windows lets go of it.
+//! runs, otherwise its own. It ends soon after the last widget has left the screen.
 
 mod card;
 mod winrt;
@@ -13,6 +13,7 @@ use crate::model::{HistoryPoint, HistoryRange, TelemetrySample};
 use crate::telemetry::TelemetryCollector;
 use card::Point;
 use std::ffi::c_void;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -22,13 +23,13 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoRegisterClassObject, CoRevokeClassObject, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
     REGCLS_MULTIPLEUSE,
 };
-use windows_core::{implement, IUnknown, OutRef, Ref};
+use windows_core::{implement, IUnknown, OutRef, Ref, RuntimeName};
 use winrt::*;
 
 /// The provider's class id. The package manifest in `scripts/build-msix.mjs` names the same one.
 const CLASS_ID: GUID = GUID::from_u128(0xae4a6268_837a_40b9_8d79_82d8b69f0a56);
 
-/// How long the program stays after Windows has let go of it, because the board is often opened again.
+/// How long the program stays without a widget on screen, because the board is often opened again.
 const LINGER: Duration = Duration::from_secs(60);
 
 enum Event {
@@ -39,8 +40,8 @@ enum Event {
     /// A widget is off screen.
     Hide(HSTRING),
     Remove(HSTRING),
-    /// The button of a paused widget was clicked.
-    Resume,
+    /// A part of the widget was clicked. The card names the action.
+    Action(HSTRING),
     /// The background process has sent something, or has ended.
     Pipe,
     /// Windows has taken or released the provider.
@@ -58,7 +59,7 @@ impl IClassFactory_Impl for Factory_Impl {
         if !outer.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let provider: IWidgetProvider = Provider::new(self.0.clone()).into();
+        let provider: IUnknown = Provider::new(self.0.clone()).into();
         provider.query(iid, object).ok()
     }
 
@@ -74,7 +75,7 @@ impl IClassFactory_Impl for Factory_Impl {
 }
 
 /// Receives the calls from Windows and only passes them on, because Windows waits for each to return.
-#[implement(IWidgetProvider)]
+#[implement(NamedWidgetProvider)]
 struct Provider(Sender<Event>);
 
 impl Provider {
@@ -115,10 +116,7 @@ impl IWidgetProvider_Impl for Provider_Impl {
     unsafe fn on_action_invoked(&self, args: Ref<IWidgetActionInvokedArgs>) -> Result<()> {
         let mut verb = HSTRING::new();
         args.ok()?.verb(&mut verb)?;
-        match verb == "resume" {
-            true => self.pass_on(Event::Resume),
-            false => Ok(()),
-        }
+        self.pass_on(Event::Action(verb))
     }
 
     unsafe fn on_widget_context_changed(&self, _args: Ref<IInspectableBase>) -> Result<()> {
@@ -146,7 +144,7 @@ impl IInspectableBase_Impl for Provider_Impl {
     }
 
     unsafe fn runtime_class_name(&self, name: OutRef<HSTRING>) -> Result<()> {
-        name.write(HSTRING::new())
+        name.write(NamedWidgetProvider::NAME.into())
     }
 
     unsafe fn trust_level(&self, level: *mut i32) -> Result<()> {
@@ -201,7 +199,8 @@ pub fn run() {
         let _ = CoRevokeClassObject(class);
     }
     // From here on Windows starts a new process, but it may have come back to this one just before.
-    while REFERENCES.load(Ordering::SeqCst) > 0 {
+    while let Ok(event) = queue.try_recv() {
+        engine.handle(event);
         engine.run(&queue);
     }
 }
@@ -220,15 +219,15 @@ impl Engine {
         }
     }
 
-    /// Returns when Windows has not used the program for a while.
+    /// Returns when no widget has been on screen for a while. Windows holds on to the program for longer,
+    /// but it starts a new one when it needs it.
     fn run(&mut self, queue: &Receiver<Event>) {
-        let mut unused_since = Instant::now();
+        let mut idle_since = Instant::now();
         loop {
-            let used = REFERENCES.load(Ordering::SeqCst) > 0;
             let wake_at = match &self.source {
-                _ if !used => Some(unused_since + LINGER),
+                None => Some(idle_since + LINGER),
                 Some(Source::Own { next, .. }) => Some(*next),
-                _ => None,
+                Some(Source::App { .. }) => None,
             };
             let event = match wake_at {
                 Some(at) => queue.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -236,12 +235,10 @@ impl Engine {
             };
             match event {
                 Ok(event) => {
-                    if matches!(event, Event::References) {
-                        unused_since = Instant::now();
-                    }
                     self.handle(event);
+                    idle_since = Instant::now();
                 }
-                Err(RecvTimeoutError::Timeout) if used => self.sample(),
+                Err(RecvTimeoutError::Timeout) if self.source.is_some() => self.sample(),
                 Err(_) => return,
             }
         }
@@ -271,8 +268,11 @@ impl Engine {
                 self.widgets.retain(|w| w.id != id);
                 self.stop_source_if_unused();
             }
-            Event::Resume => {
-                if let Some(Source::App { client, .. }) = &self.source {
+            Event::Action(action) => {
+                let action = action.to_string_lossy();
+                if action.starts_with("winperfwidget://") {
+                    open_app(&action);
+                } else if let Some(Source::App { client, .. }) = &self.source {
                     client.send(ClientMsg::SetPaused(false));
                 }
             }
@@ -406,6 +406,16 @@ impl Engine {
     }
 }
 
+/// Opens a page of the app, in the copy that runs already if there is one.
+///
+/// The card could name the page as a link, but then Windows asks before each opening whether the user
+/// meant to switch apps.
+fn open_app(link: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe.with_file_name("winperfwidget.exe")).arg(link).spawn();
+    }
+}
+
 fn send(manager: &IWidgetManager, id: &HSTRING, template: Option<&str>, data: &str) -> Result<()> {
     unsafe {
         let mut options = None;
@@ -422,6 +432,7 @@ fn send(manager: &IWidgetManager, id: &HSTRING, template: Option<&str>, data: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_core::IInspectable;
 
     /// Stands in for the objects that Windows passes to the provider.
     #[implement(IWidgetContext, IWidgetActionInvokedArgs)]
@@ -464,6 +475,9 @@ mod tests {
             IWidgetProvider::from_raw(provider)
         };
         assert_eq!(REFERENCES.load(Ordering::SeqCst), 1);
+        // Without the name Windows cannot call the provider, and the board says it cannot add the widget.
+        let name = provider.cast::<IInspectable>().unwrap().GetRuntimeClassName().unwrap();
+        assert_eq!(name, "Microsoft.Windows.Widgets.Providers.IWidgetProvider");
         let context: IWidgetContext = FromWindows.into();
         let args: IWidgetActionInvokedArgs = FromWindows.into();
         let id = HSTRING::from("w1");
@@ -485,12 +499,12 @@ mod tests {
                 Event::Show(id) => format!("show {id}"),
                 Event::Hide(id) => format!("hide {id}"),
                 Event::Remove(id) => format!("remove {id}"),
-                Event::Resume => "resume".into(),
+                Event::Action(verb) => format!("action {verb}"),
                 Event::References => "references".into(),
                 Event::Pipe => "pipe".into(),
             })
             .collect();
-        assert_eq!(calls, ["references", "create w1", "show w1", "resume", "hide w1", "remove w1", "references"]);
+        assert_eq!(calls, ["references", "create w1", "show w1", "action resume", "hide w1", "remove w1", "references"]);
     }
 
     #[test]
