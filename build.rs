@@ -12,10 +12,8 @@ fn main() {
         res.set_icon("icons/icon.ico");
         res.set("ProductName", "WinPerfWidget");
         res.set("CompanyName", "Kabron Kline");
-        res.set(
-            "FileDescription",
-            "WinPerfWidget — Windows 11 Taskbar Performance & History Studio",
-        );
+        // Task Manager and the taskbar settings show this as the name of the app.
+        res.set("FileDescription", "Performance");
         res.set("InternalName", "winperfwidget");
         res.set("OriginalFilename", "winperfwidget.exe");
         res.set("LegalCopyright", "Copyright (c) 2026 Kabron Kline (MIT License)");

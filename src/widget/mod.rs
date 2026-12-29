@@ -7,7 +7,7 @@
 mod card;
 mod winrt;
 
-use crate::config::{app_data_dir, load_config_from, AppConfig};
+use crate::config::{app_data_dir, load_config_from, widget_added_path, AppConfig};
 use crate::ipc::{ClientMsg, PipeClient, ServerMsg};
 use crate::model::{HistoryPoint, HistoryRange, TelemetrySample};
 use crate::telemetry::TelemetryCollector;
@@ -205,6 +205,28 @@ pub fn run() {
     }
 }
 
+/// Finds out whether the widget is on the board, for the tip in the dashboard on how to add it.
+pub fn check() {
+    let (mut count, mut ids) = (0, std::ptr::null_mut());
+    // The list of ids is not freed, because the program ends here.
+    let found = unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
+            && widget_manager().and_then(|m| m.get_widget_ids(&mut count, &mut ids)).is_ok()
+    };
+    if found && count > 0 {
+        mark_as_added();
+    }
+}
+
+fn mark_as_added() {
+    let dir = app_data_dir();
+    let mark = widget_added_path(&dir);
+    if !mark.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(mark, "");
+    }
+}
+
 impl Engine {
     fn new(events: Sender<Event>) -> Self {
         Self {
@@ -247,10 +269,12 @@ impl Engine {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Create(id) => {
+                mark_as_added();
                 let at = self.widget(id);
                 self.update(at);
             }
             Event::Show(id) => {
+                mark_as_added();
                 let at = self.widget(id);
                 self.widgets[at].on_screen = true;
                 if self.source.is_none() {

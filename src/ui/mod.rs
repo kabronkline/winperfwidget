@@ -151,7 +151,7 @@ pub fn run_flyout_ui(smoke_secs: Option<u64>) {
 
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("WinPerfWidget Flyout")
+            .with_title("Performance")
             .with_inner_size(size)
             .with_position([px, py])
             .with_decorations(false)
@@ -178,6 +178,13 @@ pub fn run_flyout_ui(smoke_secs: Option<u64>) {
     let _ = apply_win11_window_style;
 }
 
+/// Asks the widget's program to look whether the widget is on the Widgets board already.
+fn check_for_board_widget() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe.with_file_name("winperfwidget-widget.exe")).arg("--check").spawn();
+    }
+}
+
 pub fn run_dashboard_ui(initial_tab: Option<String>, smoke_secs: Option<u64>) {
     let client = match PipeClient::connect("dashboard", 10) {
         Ok(c) => c,
@@ -191,7 +198,7 @@ pub fn run_dashboard_ui(initial_tab: Option<String>, smoke_secs: Option<u64>) {
     };
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("WinPerfWidget — Performance & History Studio")
+            .with_title("Performance")
             .with_inner_size([1320.0, 860.0])
             .with_min_inner_size([960.0, 620.0])
             .with_icon(std::sync::Arc::new(icon))

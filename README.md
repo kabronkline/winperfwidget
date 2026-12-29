@@ -96,11 +96,11 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 ## Features
 
 ### Windows 11 Widgets Board
-- **System performance** widget next to Weather: live CPU, memory, GPU and network readings with charts of the last minute, in small, medium and large. The large size also lists the busiest processes.
+- **Performance** widget next to Weather: live CPU, memory, GPU and network readings with charts of the last minute, in small, medium and large. The large size also lists the busiest processes.
 - Click a chart to open that subsystem in the full view.
 - Uses your chart colors, units and alert thresholds, and follows the board's light or dark theme.
 - Takes readings only while the board shows it, and works even when the taskbar monitor is not running.
-- To add it, open the board (`Win + W`), choose **Add widgets**, and pin **System performance**. Windows only accepts widgets from installed packages, so it comes with the Microsoft Store version.
+- To add it, open the board (`Win + W`), choose **Add widgets**, and pin **Performance**. If it is not listed right after installing, sign out of Windows and back in once: the Windows service behind the board can miss a new app. Windows only accepts widgets from installed packages, so it comes with the Microsoft Store version.
 
 ### Taskbar Pill & On-Demand Flyout
 - **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with adjustable opacity, analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left (next to the Weather button), Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.

@@ -9,6 +9,10 @@ const rootDir = path.resolve(__dirname, '..');
 // The same as CLASS_ID in src/widget/mod.rs.
 const widgetClassId = 'AE4A6268-837A-40B9-8D79-82D8B69F0A56';
 
+// The name that Windows shows: in the Start menu, the startup apps and the Widgets board. The name of
+// the package itself has to stay the one that is reserved in the Store.
+const appName = 'Performance';
+
 function parseArgs(argv) {
   const opts = {
     skipBuild: false,
@@ -100,19 +104,19 @@ function renderWidgetExtensions() {
     `<Screenshots><Screenshot Path="assets\\WidgetScreenshot${theme}.png" DisplayAltText="CPU, memory, GPU and network charts" /></Screenshots>`;
   return `<com:Extension Category="windows.comServer">
           <com:ComServer>
-            <com:ExeServer Executable="app\\winperfwidget-widget.exe" DisplayName="WinPerfWidget widget">
-              <com:Class Id="${widgetClassId}" DisplayName="WinPerfWidget widget" />
+            <com:ExeServer Executable="app\\winperfwidget-widget.exe" DisplayName="${appName}">
+              <com:Class Id="${widgetClassId}" DisplayName="${appName}" />
             </com:ExeServer>
           </com:ComServer>
         </com:Extension>
         <uap3:Extension Category="windows.appExtension">
-          <uap3:AppExtension Name="com.microsoft.windows.widgets" Id="WinPerfWidget" DisplayName="WinPerfWidget" PublicFolder="Public">
+          <uap3:AppExtension Name="com.microsoft.windows.widgets" Id="WinPerfWidget" DisplayName="${appName}" PublicFolder="Public">
             <uap3:Properties>
               <WidgetProvider>
                 <ProviderIcons><Icon Path="assets\\Square44x44Logo.png" /></ProviderIcons>
                 <Activation><CreateInstance ClassId="${widgetClassId}" /></Activation>
                 <Definitions>
-                  <Definition Id="SystemPerformance" DisplayName="System performance" Description="Live CPU, memory, GPU and network charts. The large size also lists the busiest processes." AllowMultiple="false">
+                  <Definition Id="SystemPerformance" DisplayName="${appName}" Description="Live CPU, memory, GPU and network charts. The large size also lists the busiest processes." AllowMultiple="false">
                     <Capabilities>
                       ${sizes}
                     </Capabilities>
@@ -139,6 +143,7 @@ function renderAppxManifest(opts) {
     publisher: escapeXmlText(opts.publisher),
     version: `${opts.version}.0`,
     displayName: escapeXmlText(opts.displayName),
+    appName,
     publisherDisplayName: escapeXmlText(opts.publisherDisplayName),
     description: escapeXmlText(
       'Ultra-lightweight pure native Rust Windows 11 taskbar performance widget and historical telemetry studio.',
@@ -158,11 +163,11 @@ function renderAppxManifest(opts) {
     extensions: `<Extensions>
         <uap3:Extension Category="windows.protocol">
           <uap3:Protocol Name="winperfwidget" Parameters="&quot;%1&quot;">
-            <uap:DisplayName>WinPerfWidget</uap:DisplayName>
+            <uap:DisplayName>${appName}</uap:DisplayName>
           </uap3:Protocol>
         </uap3:Extension>
         <desktop:Extension Category="windows.startupTask" Executable="app\\winperfwidget.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--background">
-          <desktop:StartupTask TaskId="WinPerfWidgetStartup" Enabled="false" DisplayName="WinPerfWidget Taskbar Monitor" />
+          <desktop:StartupTask TaskId="WinPerfWidgetStartup" Enabled="false" DisplayName="${appName}" />
         </desktop:Extension>
         ${renderWidgetExtensions()}
       </Extensions>`,
@@ -267,6 +272,10 @@ function verifyMsixArchive(msixPath, expected) {
     {
       label: `<DisplayName>${expected.displayName}</DisplayName>`,
       pattern: new RegExp(`<DisplayName>${escapeRegex(escapeXmlText(expected.displayName))}</DisplayName>`),
+    },
+    {
+      label: `the name "${appName}" for the app and its widget`,
+      pattern: new RegExp(`<uap:VisualElements[^>]*DisplayName="${appName}"[\\s\\S]*<Definition[^>]*DisplayName="${appName}"`),
     },
     {
       label: `<PublisherDisplayName>${expected.publisherDisplayName}</PublisherDisplayName>`,

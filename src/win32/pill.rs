@@ -511,7 +511,7 @@ impl PillWindow {
             let hwnd = CreateWindowExW(
                 ex_style,
                 windows::core::PCWSTR(class_name),
-                w!("WinPerfWidget Pill"),
+                w!("Performance"),
                 WS_POPUP,
                 10,
                 10,

@@ -382,7 +382,7 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
         ui.label(
             RichText::new(
                 "Windows 11 blocks non-admin user-mode access to Ring-0 Super I/O chips (e.g., Nuvoton NCT6687D for CPU_FAN, PUMP_FAN, SYS_FAN, VRM/Chipset temps, and CPU Tctl/Tdie). \
-                WinPerfWidget automatically connects with zero bloat whenever either of these shared-memory bridges is active:"
+                Performance automatically connects with zero bloat whenever either of these shared-memory bridges is active:"
             )
             .size(11.5)
             .color(palette.text_secondary),
@@ -390,6 +390,6 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
         ui.add_space(6.0);
         ui.label(RichText::new("• HWiNFO64: Settings → Shared Memory Support → Enable (uses modern signed driver / PawnIO).").size(11.5));
         ui.label(RichText::new("• AIDA64: Preferences → Hardware Monitoring → External Applications → Enable Shared Memory.").size(11.5));
-        ui.label(RichText::new("• Running WinPerfWidget elevated also enables native NVMe SSD temperature reads automatically.").size(11.5).color(palette.text_secondary));
+        ui.label(RichText::new("• Running Performance elevated also enables native NVMe SSD temperature reads automatically.").size(11.5).color(palette.text_secondary));
     });
 }

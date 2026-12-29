@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, CpuViewMode, FontChoice, THEME_PRESETS};
+use crate::config::{app_data_dir, widget_added_path, AppConfig, CpuViewMode, FontChoice, THEME_PRESETS};
 use crate::format::{format_bytes, format_net_rate, format_temp};
 use crate::ipc::{ClientMsg, PipeClient, ServerMsg};
 use crate::model::{
@@ -88,6 +88,10 @@ pub struct DashboardApp {
     pub customize_tab: usize,
     pub new_profile_name: String,
     pub status_toast: Option<(String, Instant)>,
+    /// Windows 11 has the Widgets board, and it only takes widgets from installed packages.
+    pub has_board_widget: bool,
+    /// From when on the tip about the widget shows. Gone when it is closed or the widget is on the board.
+    widget_tip_from: Option<Instant>,
 
     fonts_loaded: bool,
     last_font: Option<FontChoice>,
@@ -142,6 +146,8 @@ impl DashboardApp {
             customize_tab,
             new_profile_name: String::new(),
             status_toast: None,
+            has_board_widget: false,
+            widget_tip_from: None,
             fonts_loaded: false,
             last_font: None,
             req_seq: 1,
@@ -218,10 +224,17 @@ impl DashboardApp {
                     let mut inv = *inventory;
                     crate::ui::enrich_inventory_with_nvml(self.nvml.as_ref(), &mut inv);
                     self.inventory = inv;
+                    self.has_board_widget = self.inventory.os.build.parse::<u32>().is_ok_and(|b| b >= 22000)
+                        && crate::telemetry::system_state::is_msix_packaged();
                     self.cpu_view_mode = config.charts.cpu_default_view;
                     self.cpu_show_kernel = config.charts.show_kernel_times;
                     self.cpu_grid_cols = config.charts.cpu_grid_cols;
                     self.config = *config;
+                    if self.has_board_widget && !self.config.dashboard.widget_tip_closed {
+                        // An older version may have added the widget. The answer comes well before the tip.
+                        crate::ui::check_for_board_widget();
+                        self.widget_tip_from = Some(Instant::now() + Duration::from_secs(2));
+                    }
                     self.monitors = monitors;
                     self.recent_spikes = recent_spikes;
                     self.paused = paused;
@@ -482,6 +495,30 @@ impl eframe::App for DashboardApp {
                     });
                 });
             });
+
+        if self.widget_tip_from.is_some()
+            && (self.config.dashboard.widget_tip_closed || widget_added_path(&app_data_dir()).exists())
+        {
+            self.widget_tip_from = None;
+        }
+        if self.widget_tip_from.is_some_and(|from| Instant::now() >= from) {
+            egui::TopBottomPanel::top("widget_tip")
+                .frame(
+                    egui::Frame::none()
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        views::customize::draw_widget_tip(ui, &palette);
+                        if ui.button("Close").clicked() {
+                            self.config.dashboard.widget_tip_closed = true;
+                            self.send_config();
+                        }
+                    });
+                });
+        }
 
         // Left Sidebar (modeled after ref.png!)
         let sidebar_w = if self.config.dashboard.sidebar_collapsed { 56.0 } else { 238.0 };

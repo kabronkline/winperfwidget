@@ -630,6 +630,8 @@ pub struct DashboardConfig {
     pub overview_cards: Vec<OverviewCardConfig>,
     pub window_width: f32,
     pub window_height: f32,
+    /// Whether the tip about the Widgets board has been closed.
+    pub widget_tip_closed: bool,
 }
 
 impl Default for DashboardConfig {
@@ -663,6 +665,7 @@ impl Default for DashboardConfig {
             ],
             window_width: 1320.0,
             window_height: 860.0,
+            widget_tip_closed: false,
         }
     }
 }
@@ -1058,6 +1061,11 @@ pub fn app_data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("WinPerfWidget")
+}
+
+/// The widget's program leaves this file once the widget is on the Widgets board.
+pub fn widget_added_path(dir: &Path) -> PathBuf {
+    dir.join("widget-added")
 }
 
 pub fn config_path(dir: &Path) -> PathBuf {

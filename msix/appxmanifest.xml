@@ -32,7 +32,7 @@
     <Application Id="${applicationId}" Executable="${executable}" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
        BackgroundColor="${backgroundColor}"
-       DisplayName="${displayName}"
+       DisplayName="${appName}"
        Square150x150Logo="${square150x150Logo}"
        Square44x44Logo="${square44x44Logo}"
        Description="${description}">

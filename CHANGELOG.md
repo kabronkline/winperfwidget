@@ -2,6 +2,16 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [Unreleased]
+### Added
+- **Help with adding the widget:** the Microsoft Store version says once in the dashboard how to add the widget to the Widgets board, with a button that opens the board. The tip goes away by itself when the widget is there. The steps stay under Customize → About & Privacy.
+
+### Changed
+- **Shorter name:** Windows and the app now say "Performance": the Start menu, the Widgets board, the window titles, the tray icon and Task Manager. The project and its Microsoft Store page are still called WinPerfWidget, and settings and history stay where they are.
+
+### Known Issues
+- **Widget not offered right after installing:** the Windows service behind the Widgets board can miss an app that is installed while it runs. Signing out of Windows and back in once makes it appear.
+
 ## [1.1.0] — 2026-12-29
 ### Added
 - **Widget for the Windows 11 Widgets board:** "System performance" shows live CPU, memory, GPU and network readings with charts of the last minute, in three sizes. The large size also lists the busiest processes, and a click on a chart opens its full view. The widget comes with the Microsoft Store version and takes readings only while the board shows it.

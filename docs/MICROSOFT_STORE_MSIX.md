@@ -66,7 +66,8 @@ With Developer Mode on, Windows installs the unpacked package without a certific
 node scripts/build-msix.mjs --skip-build --skip-upload-bundle --identity-name=KabronKline.WinPerfWidget.Dev
 Add-AppxPackage -Register release\msix-stage\AppxManifest.xml
 
-# Pin "System performance" in the board (Win+W, "Add widgets"). When done:
+# Pin "Performance" in the board (Win+W, "Add widgets"). If it is missing, sign out and in once: the running
+# Widgets service can miss a new app. When done:
 Get-AppxPackage KabronKline.WinPerfWidget.Dev | Remove-AppxPackage
 ```
 
@@ -87,11 +88,11 @@ Why runFullTrust is required:
 5. The package has a widget for the Windows 11 Widgets board. Its provider (winperfwidget-widget.exe) is an out-of-process COM server that Windows starts for the board. It takes readings only while the board shows the widget, and ends a minute later.
 
 How reviewers can test the app:
-1. Launch WinPerfWidget — the taskbar pill appears and the full Performance & History Studio opens on first launch.
+1. Launch the app, which the Start menu lists as "Performance" — the taskbar pill appears and the full Performance & History Studio opens on first launch.
 2. Click the taskbar pill to toggle the compact flyout, or browse Overview, CPU, Memory, Disk, Network, GPU, Sensors & Firmware, History & Compare, Processes, and Customize tabs.
 3. Deep links such as winperfwidget://tab/sensors open directly to the requested tab.
-4. On Windows 11, open the Widgets board (Win+W), choose "Add widgets" and pin "System performance". It shows live CPU, memory, GPU and network charts in three sizes, and a click on a chart opens it in the Performance & History Studio.
-5. Right-click the taskbar pill or system tray icon and choose "Quit WinPerfWidget" to exit cleanly.
+4. On Windows 11, open the Widgets board (Win+W), choose "Add widgets" and pin "Performance". If it is not listed, sign out and in once, because the Widgets service of Windows can miss a new app. It shows live CPU, memory, GPU and network charts in three sizes, and a click on a chart opens it in the Performance & History Studio.
+5. Right-click the taskbar pill or system tray icon and choose "Quit" to exit cleanly.
 ```
 
 ---

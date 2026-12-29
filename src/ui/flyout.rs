@@ -185,7 +185,7 @@ impl eframe::App for FlyoutApp {
                 // Header
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("WinPerfWidget").size(15.0).strong().color(palette.text_primary));
+                        ui.label(RichText::new("Performance").size(15.0).strong().color(palette.text_primary));
                         let gpu_short = self
                             .inventory
                             .gpus

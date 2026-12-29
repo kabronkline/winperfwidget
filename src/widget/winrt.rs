@@ -67,6 +67,7 @@ pub unsafe trait IWidgetActionInvokedArgs: IInspectableBase {
 #[interface("71CB10C0-671E-48E3-B995-207940397123")]
 pub unsafe trait IWidgetManager: IInspectableBase {
     pub fn update_widget(&self, options: Ref<IWidgetUpdateRequestOptions>) -> Result<()>;
+    pub fn get_widget_ids(&self, count: *mut u32, ids: *mut *mut HSTRING) -> Result<()>;
 }
 
 #[interface("7F233B06-28E5-5E2B-8C04-A4FA747C28C7")]

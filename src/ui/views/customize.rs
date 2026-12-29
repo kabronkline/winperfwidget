@@ -674,11 +674,27 @@ fn rule_editor(ui: &mut egui::Ui, label: &str, rule: &mut crate::config::AlertRu
     ch
 }
 
-fn draw_about_tab(_app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) {
+/// How to add the widget to the Widgets board, which only the user can do.
+pub fn draw_widget_tip(ui: &mut egui::Ui, palette: &ResolvedPalette) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new("Add Performance to the Windows Widgets board").size(13.0).strong());
+        // The service behind the board can miss an app that was installed while it was running.
+        ui.label(
+            RichText::new("In the board, choose Add widgets (+), then Performance. Not listed? Sign out of Windows and back in once.")
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
+    });
+    if ui.button("Open Widgets Board").clicked() {
+        crate::telemetry::system_state::open_uri("ms-widgetboard:");
+    }
+}
+
+fn draw_about_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) {
     let is_store = crate::telemetry::system_state::is_msix_packaged();
     card_frame(palette).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("WinPerfWidget").size(20.0).strong());
+            ui.label(RichText::new("Performance").size(20.0).strong());
             ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(13.0).color(palette.text_secondary));
             egui::Frame::none()
                 .fill(with_alpha(palette.accent, 0.16))
@@ -716,6 +732,11 @@ fn draw_about_tab(_app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolved
             }
         });
     });
+
+    if app.has_board_widget {
+        ui.add_space(10.0);
+        card_frame(palette).show(ui, |ui| ui.horizontal(|ui| draw_widget_tip(ui, palette)));
+    }
 
     ui.add_space(10.0);
     card_frame(palette).show(ui, |ui| {

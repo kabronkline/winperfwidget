@@ -13,5 +13,9 @@ mod telemetry;
 mod widget;
 
 fn main() {
-    widget::run();
+    if std::env::args().any(|a| a == "--check") {
+        widget::check();
+    } else {
+        widget::run();
+    }
 }

@@ -149,7 +149,7 @@ fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
 /// Text for the tray tooltip: the latest reading, or a placeholder until there is one.
 fn tray_tooltip(latest: Option<&TelemetrySample>, unit: TempUnit) -> String {
     let Some(sample) = latest else {
-        return "WinPerfWidget — Starting...".to_string();
+        return "Performance — Starting...".to_string();
     };
     let gpu_part = sample
         .gpus
@@ -163,7 +163,7 @@ fn tray_tooltip(latest: Option<&TelemetrySample>, unit: TempUnit) -> String {
         })
         .unwrap_or_default();
     format!(
-        "WinPerfWidget — CPU {:.0}% | RAM {:.0}%{}",
+        "Performance — CPU {:.0}% | RAM {:.0}%{}",
         sample.cpu.total_pct, sample.memory.used_pct, gpu_part
     )
 }
@@ -284,7 +284,7 @@ unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u3
     let checked = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FLYOUT as usize, w!("Open Flyout"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, w!("Open Full Dashboard"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_CUSTOMIZE as usize, w!("Customize WinPerfWidget..."));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CUSTOMIZE as usize, w!("Customize..."));
     let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT as usize, w!("About & Privacy..."));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_LIGHT as usize, w!("Theme: Windows 11 Light"));
@@ -294,7 +294,7 @@ unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u3
     let _ = AppendMenuW(menu, checked(pill_enabled), CMD_TOGGLE_PILL as usize, w!("Show Taskbar Pill"));
     let _ = AppendMenuW(menu, checked(paused), CMD_PAUSE as usize, w!("Pause Telemetry"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit WinPerfWidget"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit"));
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -737,17 +737,17 @@ mod tests {
 
     #[test]
     fn test_tray_tooltip() {
-        assert_eq!(tray_tooltip(None, TempUnit::Celsius), "WinPerfWidget — Starting...");
+        assert_eq!(tray_tooltip(None, TempUnit::Celsius), "Performance — Starting...");
 
         let mut s = TelemetrySample::default();
         s.cpu.total_pct = 12.4;
         s.memory.used_pct = 40.0;
-        assert_eq!(tray_tooltip(Some(&s), TempUnit::Celsius), "WinPerfWidget — CPU 12% | RAM 40%");
+        assert_eq!(tray_tooltip(Some(&s), TempUnit::Celsius), "Performance — CPU 12% | RAM 40%");
 
         s.gpus.push(GpuSample { util_pct: 7.0, temp_c: Some(50.0), ..Default::default() });
         assert_eq!(
             tray_tooltip(Some(&s), TempUnit::Fahrenheit),
-            "WinPerfWidget — CPU 12% | RAM 40% | GPU 7% 122°F"
+            "Performance — CPU 12% | RAM 40% | GPU 7% 122°F"
         );
     }
 }
