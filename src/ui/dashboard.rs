@@ -270,12 +270,14 @@ impl DashboardApp {
                         }
                     }
                 }
-                ServerMsg::NavigateTab(slug) => {
-                    if slug == "about" {
-                        self.active_tab = ActiveTab::Customize;
-                        self.customize_tab = 6;
-                    } else {
-                        self.active_tab = ActiveTab::from_slug(&slug);
+                ServerMsg::NavigateTab(tab) => {
+                    match tab.as_deref() {
+                        Some("about") => {
+                            self.active_tab = ActiveTab::Customize;
+                            self.customize_tab = 6;
+                        }
+                        Some(slug) => self.active_tab = ActiveTab::from_slug(slug),
+                        None => {}
                     }
                     // The request comes from elsewhere, so this window may be covered or minimized.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

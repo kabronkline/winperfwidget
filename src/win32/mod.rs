@@ -29,9 +29,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
+    AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
     SetTimer, KillTimer,
     TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN,
@@ -220,10 +220,12 @@ impl DaemonState {
 
     fn open_dashboard(&mut self, tab: Option<&str>) {
         self.reap_children();
-        if self.dashboard_child.is_some() {
-            if let Some(t) = tab {
-                self.broadcaster.broadcast(&ServerMsg::NavigateTab(t.to_string()));
-            }
+        if let Some(child) = &self.dashboard_child {
+            // Windows lets the process that was clicked choose the window in front, so that right is
+            // passed on. The dashboard also simulates a key press to get it, but Windows drops that
+            // while an elevated window is in front.
+            let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+            self.broadcaster.broadcast(&ServerMsg::NavigateTab(tab.map(str::to_string)));
         } else {
             self.dashboard_child = spawn_ui_child("dashboard", tab);
         }

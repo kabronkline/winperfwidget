@@ -12,6 +12,7 @@ All notable changes to **WinPerfWidget** are documented here.
 - **Tray icon after an Explorer restart:** the icon comes back when Explorer crashes or restarts. It also appears when the app was started before the taskbar was there.
 - **Windows left open after quitting:** the dashboard and the flyout close when the background process ends. Before, they stayed open without live data.
 - **Links to the dashboard:** a `winperfwidget://` link brings the dashboard to the front. Before, it could open behind other windows, and an open one only changed its tab.
+- **Opening a dashboard that is already open:** "Open Full Dashboard" in the menu, a middle click on the pill and "Full View" in the flyout bring it to the front, also when it is minimized, and it stays on its page. Before, nothing happened.
 
 ## [1.0.1] — 2026-12-27
 ### Fixed
