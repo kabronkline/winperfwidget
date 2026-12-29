@@ -11,6 +11,10 @@ All notable changes to **WinPerfWidget** are documented here.
 ### Changed
 - **Shorter name:** Windows and the app now say "Performance": the Start menu, the Widgets board, the window titles, the tray icon and Task Manager. The project and its Microsoft Store page are still called WinPerfWidget, and settings and history stay where they are.
 
+### Fixed
+- **Overview page wider than the window:** each card shows its lines one below the other instead of side by side, so all cards fit, from the smallest window to a wide one. With a large interface scale in a small window there are two columns instead of three. Long process names are cut and no longer lie over the numbers.
+- **Empty boxes instead of symbols:** the sidebar button and the entries Overview, Sensors & Firmware, and History & Compare show their symbols.
+
 ### Known Issues
 - **Widget not offered right after installing:** the Windows service behind the Widgets board can miss an app that is installed while it runs. Signing out of Windows and back in once makes it appear.
 

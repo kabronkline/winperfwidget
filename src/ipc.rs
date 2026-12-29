@@ -366,6 +366,13 @@ impl PipeClient {
         Ok(client)
     }
 
+    /// A client without a background process, for tests of the windows.
+    #[cfg(test)]
+    pub fn unconnected() -> Self {
+        let (tx, ..) = LineSender::channel().unwrap();
+        Self { tx, rx: mpsc::channel().1, waker: Arc::default() }
+    }
+
     /// Starts the thread that serves the pipe with the raw handle `raw_h` and closes it at the end.
     fn start(raw_h: usize) -> Result<Self, String> {
         let (tx, outgoing, queued) = LineSender::channel().ok_or("Failed to create an event")?;
