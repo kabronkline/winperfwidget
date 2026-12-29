@@ -76,7 +76,8 @@ pub enum ServerMsg {
         format: String,
         content: String,
     },
-    NavigateTab(String),
+    /// Brings the dashboard to the front. Without a tab it stays on the page it shows.
+    NavigateTab(Option<String>),
     CloseFlyout,
 }
 
