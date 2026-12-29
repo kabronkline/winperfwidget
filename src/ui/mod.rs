@@ -1,8 +1,10 @@
 pub mod charts;
 pub mod dashboard;
+pub mod display_link;
 pub mod flyout;
 pub mod theme;
 pub mod time_bar;
+pub mod tpm;
 pub mod views;
 
 use crate::ipc::{PipeClient, ServerMsg};
@@ -176,6 +178,41 @@ pub fn run_flyout_ui(smoke_secs: Option<u64>) {
         }),
     );
     let _ = apply_win11_window_style;
+}
+
+/// Something that takes a moment to read, so it is read in the background.
+pub struct Loaded<T> {
+    value: Option<T>,
+    pending: Option<std::sync::mpsc::Receiver<T>>,
+}
+
+impl<T> Default for Loaded<T> {
+    fn default() -> Self {
+        Self { value: None, pending: None }
+    }
+}
+
+impl<T: Send + 'static> Loaded<T> {
+    /// The last value stays until the new one is there.
+    pub fn load(&mut self, ctx: &egui::Context, read: fn() -> T) {
+        if self.pending.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(read());
+                ctx.request_repaint();
+            });
+            self.pending = Some(receiver);
+        }
+    }
+
+    pub fn get(&mut self) -> Option<&T> {
+        if let Some(value) = self.pending.as_ref().and_then(|p| p.try_recv().ok()) {
+            self.value = Some(value);
+            self.pending = None;
+        }
+        self.value.as_ref()
+    }
 }
 
 /// Asks the widget's program to look whether the widget is on the Widgets board already.

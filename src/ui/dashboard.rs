@@ -6,9 +6,11 @@ use crate::model::{
     TelemetrySample,
 };
 use crate::ui::charts::draw_sparkline;
+use crate::ui::display_link::{read_display_links, DisplayLink};
 use crate::ui::theme::{apply_theme, load_windows_fonts, with_alpha, ResolvedPalette};
 use crate::ui::time_bar::draw_time_bar;
-use crate::ui::views;
+use crate::ui::tpm::{read_tpm, TpmReport};
+use crate::ui::{views, Loaded};
 use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -65,6 +67,10 @@ pub struct DashboardApp {
     pub queried: HistoryQueryResult,
     pub recent_spikes: Vec<SpikeEvent>,
     pub active_tab: ActiveTab,
+    /// The page that was drawn last.
+    shown_tab: Option<ActiveTab>,
+    pub display_links: Loaded<Vec<DisplayLink>>,
+    pub tpm: Loaded<TpmReport>,
     pub range: HistoryRange,
     pub zoom_from: Option<u64>,
     pub zoom_to: Option<u64>,
@@ -125,6 +131,9 @@ impl DashboardApp {
             queried: HistoryQueryResult::default(),
             recent_spikes: Vec::new(),
             active_tab,
+            shown_tab: None,
+            display_links: Loaded::default(),
+            tpm: Loaded::default(),
             range: HistoryRange::M1,
             zoom_from: None,
             zoom_to: None,
@@ -230,7 +239,10 @@ impl DashboardApp {
                     self.cpu_show_kernel = config.charts.show_kernel_times;
                     self.cpu_grid_cols = config.charts.cpu_grid_cols;
                     self.config = *config;
-                    if self.has_board_widget && !self.config.dashboard.widget_tip_closed {
+                    if self.has_board_widget
+                        && !self.config.dashboard.widget_tip_closed
+                        && !widget_added_path(&app_data_dir()).exists()
+                    {
                         // An older version may have added the widget. The answer comes well before the tip.
                         crate::ui::check_for_board_widget();
                         self.widget_tip_from = Some(Instant::now() + Duration::from_secs(2));
@@ -588,6 +600,17 @@ impl eframe::App for DashboardApp {
                         self.export_window(fmt);
                     }
                     ui.add_space(10.0);
+                }
+
+                // Read when the page opens and when the user comes back to the window, not in between.
+                let is_new = self.shown_tab.as_ref() != Some(&self.active_tab);
+                if is_new || ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+                    self.shown_tab = Some(self.active_tab.clone());
+                    match self.active_tab {
+                        ActiveTab::Gpu(_) => self.display_links.load(ctx, read_display_links),
+                        ActiveTab::Sensors => self.tpm.load(ctx, read_tpm),
+                        _ => {}
+                    }
                 }
 
                 egui::ScrollArea::vertical()

@@ -1,4 +1,4 @@
-use crate::format::{format_bytes, format_temp};
+use crate::format::{format_bytes, format_date_short, format_temp};
 use crate::model::SensorCategory;
 use crate::ui::dashboard::DashboardApp;
 use crate::ui::theme::{card_frame, with_alpha, ResolvedPalette};
@@ -328,6 +328,8 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
         }
     });
 
+    draw_tpm(app, ui, palette);
+
     ui.add_space(10.0);
 
     // === SECTION 3: MOTHERBOARD FANS, VRM/CHIPSET TEMPS & VOLTAGES (BRIDGE) ===
@@ -391,5 +393,58 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
         ui.label(RichText::new("• HWiNFO64: Settings → Shared Memory Support → Enable (uses modern signed driver / PawnIO).").size(11.5));
         ui.label(RichText::new("• AIDA64: Preferences → Hardware Monitoring → External Applications → Enable Shared Memory.").size(11.5));
         ui.label(RichText::new("• Running Performance elevated also enables native NVMe SSD temperature reads automatically.").size(11.5).color(palette.text_secondary));
+    });
+}
+
+fn draw_tpm(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) {
+    let Some(tpm) = app.tpm.get().filter(|t| !t.chip.is_empty()) else {
+        return;
+    };
+    let small = |text: String| RichText::new(text).size(11.5).color(palette.text_secondary);
+    ui.add_space(10.0);
+    card_frame(palette).show(ui, |ui| {
+        ui.label(RichText::new("Security Chip (TPM)").size(14.0).strong().color(palette.accent));
+        ui.add_space(8.0);
+        ui.columns(2, |cols| {
+            egui::Grid::new("tpm_chip").num_columns(2).spacing([18.0, 4.0]).show(&mut cols[0], |ui| {
+                for (label, value) in &tpm.chip {
+                    spec_row(ui, palette, label, value);
+                }
+            });
+
+            let ui = &mut cols[1];
+            ui.label(RichText::new("Recorded uses, last 30 days").size(12.5).strong());
+            if tpm.uses.is_empty() {
+                ui.label(small("None".into()));
+            } else {
+                let mut totals: Vec<(&str, usize)> = Vec::new();
+                for tpm_use in &tpm.uses {
+                    match totals.iter_mut().find(|t| t.0 == tpm_use.what) {
+                        Some(total) => total.1 += 1,
+                        None => totals.push((tpm_use.what, 1)),
+                    }
+                }
+                let totals: Vec<_> = totals.iter().map(|(what, n)| format!("{what}: {n}")).collect();
+                ui.label(small(totals.join("  ·  ")));
+                ui.add_space(4.0);
+                let list = egui::ScrollArea::vertical().id_salt("tpm_uses").auto_shrink([false, true]);
+                list.min_scrolled_height(170.0).max_height(170.0).show(ui, |ui| {
+                    egui::Grid::new("tpm_uses").num_columns(3).striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
+                        for tpm_use in &tpm.uses {
+                            ui.label(small(format_date_short(tpm_use.at_ms)));
+                            ui.label(RichText::new(tpm_use.what).size(11.5));
+                            ui.label(RichText::new(&tpm_use.program).size(11.5).strong());
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(small(
+            "From the event logs of Windows, which record passkeys, startup checks, and Windows Hello sign-ins if their key is in this chip. \
+            Windows does not tell how busy the chip is, and shows other uses to administrators only."
+                .into(),
+        ));
     });
 }

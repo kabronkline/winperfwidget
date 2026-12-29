@@ -1,7 +1,7 @@
 use crate::format::{format_bytes, format_temp, format_temp_value};
 use crate::ui::charts::{draw_perf_chart, ChartOptions, ChartSeries};
 use crate::ui::dashboard::DashboardApp;
-use crate::ui::theme::ResolvedPalette;
+use crate::ui::theme::{card_frame, ResolvedPalette};
 use crate::ui::views::cpu::{spec_row, stat_big};
 use egui::RichText;
 
@@ -253,6 +253,31 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
                     gs.throttle_reasons.join(", ")
                 });
                 spec_row(ui, palette, "Driver version:", if g_inv.driver_version.is_empty() { "—" } else { &g_inv.driver_version });
+            });
+        });
+    }
+
+    let gpus = &app.inventory.gpus;
+    for (i, link) in app.display_links.get().into_iter().flatten().enumerate() {
+        // A second graphics card may drive a monitor without having a page of its own.
+        let has_page = gpus.iter().any(|g| g.name == link.adapter);
+        if has_page && link.adapter != g_inv.name {
+            continue;
+        }
+        ui.add_space(10.0);
+        card_frame(palette).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&link.monitor).size(14.0).strong().color(palette.gpu));
+                if !has_page && !link.adapter.is_empty() {
+                    ui.label(RichText::new(format!("on {}", link.adapter)).size(11.5).color(palette.text_secondary));
+                }
+            });
+            ui.add_space(6.0);
+            egui::Grid::new(("display_link", i)).num_columns(2).spacing([20.0, 4.0]).show(ui, |ui| {
+                for (label, value) in &link.rows {
+                    spec_row(ui, palette, label, value);
+                }
             });
         });
     }

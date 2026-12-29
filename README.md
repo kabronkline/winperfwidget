@@ -115,8 +115,8 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 - **Memory** — Interactive composition bar, Commit/Cached/Hardware Reserved breakdown, and SMBIOS Type 17 DIMM details (type, speed, voltage, part number, populated slots).
 - **Disks** — Active %, Read/Write MB/s, IOPS, average response latency, queue depth, and automatic NVMe/SSD volume-to-drive-letter mapping.
 - **Network** — Dual Receive/Send throughput (`bps` or `B/s`), packets/s, errors, link speed, and IPv4/IPv6/MAC details.
-- **GPU** — Switchable 2×2 engines (`3D`, `Copy`, `Video Decode`, `Video Encode`, `Compute`, `Mem Ctrl`, `Temp`, `Power`, `Fan`), VRAM, power/thermal overlays, plus live **NVML Fan RPM**, **PCIe Gen/Width**, **max boost clocks**, **slowdown/shutdown thermal limits**, **P-State**, and **throttle reasons**.
-- **Sensors & Firmware** — Built-in zero-admin silicon sensors, laptop battery status, and full **UEFI / BIOS / SMBIOS / Secure Boot / POST time / TPM 2.0 / ACPI table** inventory.
+- **GPU** — Switchable 2×2 engines (`3D`, `Copy`, `Video Decode`, `Video Encode`, `Compute`, `Mem Ctrl`, `Temp`, `Power`, `Fan`), VRAM, power/thermal overlays, plus live **NVML Fan RPM**, **PCIe Gen/Width**, **max boost clocks**, **slowdown/shutdown thermal limits**, **P-State**, and **throttle reasons**. For each monitor: connection (such as HDMI 2.1 or DisplayPort), resolution, refresh rate, color format, and the data rate of the picture.
+- **Sensors & Firmware** — Built-in zero-admin silicon sensors, laptop battery status, and full **UEFI / BIOS / SMBIOS / Secure Boot / POST time / TPM 2.0 / ACPI table** inventory. The TPM's status and its recorded uses in the last 30 days (when, what, and which program), without administrator rights.
 - **History & Compare** — 3-tier persistent storage (`1s` raw for 1h, `10s` min/avg/max for 24h, `60s` min/avg/max for 7d), normalized or absolute multi-metric overlays, brush drag-to-zoom, threshold spike detection with top-process attribution, and CSV/JSON export.
 - **Processes** — Live searchable and sortable top processes monitor.
 

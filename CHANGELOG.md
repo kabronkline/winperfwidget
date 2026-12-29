@@ -5,6 +5,8 @@ All notable changes to **WinPerfWidget** are documented here.
 ## [Unreleased]
 ### Added
 - **Help with adding the widget:** the Microsoft Store version says once in the dashboard how to add the widget to the Widgets board, with a button that opens the board. The tip goes away by itself when the widget is there. The steps stay under Customize → About & Privacy.
+- **Monitor connections on the GPU page:** for each monitor the kind of connection (such as HDMI 2.1 or DisplayPort), resolution, refresh rate, color format, the data rate of the picture, and what an HDMI monitor accepts at most. With an NVIDIA card, DisplayPort links also show their version, lanes and speed.
+- **TPM on the Sensors & Firmware page:** version, maker, firmware, status, failed tries and stored keys of the security chip, and a list of its recorded uses in the last 30 days with the time and the program, such as passkey sign-ins. It needs no administrator rights and causes no prompts. Windows does not tell how busy the chip is.
 
 ### Changed
 - **Shorter name:** Windows and the app now say "Performance": the Start menu, the Widgets board, the window titles, the tray icon and Task Manager. The project and its Microsoft Store page are still called WinPerfWidget, and settings and history stay where they are.
