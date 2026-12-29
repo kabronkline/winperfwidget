@@ -95,8 +95,16 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 
 ## Features
 
+### Windows 11 Widgets Board
+- **System performance** widget next to Weather: live CPU, memory, GPU and network readings with charts of the last minute, in small, medium and large. The large size also lists the busiest processes.
+- Click a chart to open that subsystem in the full view.
+- Uses your chart colors, units and alert thresholds, and follows the board's light or dark theme.
+- Takes readings only while the board shows it, and works even when the taskbar monitor is not running.
+- To add it, open the board (`Win + W`), choose **Add widgets**, and pin **System performance**. Windows only accepts widgets from installed packages, so it comes with the Microsoft Store version.
+
 ### Taskbar Pill & On-Demand Flyout
-- Translucent **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left, Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
+- **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with adjustable opacity, analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left (next to the Weather button), Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
+- Keeps clear of Start, the Weather button and the tray, and shows fewer readings where room is short.
 - Customizable metric slots (`Sparkline`, `Bars`, `Ring`, `Value`) including CPU %, CPU W, RAM, GPU %, GPU Temp, Disk, and Network.
 - Anchored Fluent **Flyout** with `1m` / `5m` / `15m` / `1h` switcher, Pin toggle, `Esc` dismiss, and clickable cards that jump directly to the full view.
 - Closing the Flyout or Dashboard tears down its child process completely, returning 100% of UI memory to Windows.
@@ -151,7 +159,7 @@ This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset
 
 ## Architecture
 
-WinPerfWidget compiles into **two lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperfwidget.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**) and an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open.
+WinPerfWidget compiles into **three lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperfwidget.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**), an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open, and a **~1.14 MB widget provider** (`winperfwidget-widget.exe`) that Windows starts for the Widgets board and that ends a minute after its widget has left the screen.
 
 ```mermaid
 flowchart LR
@@ -176,12 +184,18 @@ flowchart LR
         studio["Studio (--ui dashboard) + lazy nvml.dll"]
     end
 
+    subgraph Board["winperfwidget-widget.exe (started by Windows)"]
+        widget["Widgets Board Provider"]
+    end
+
     Collectors --> core
     core --> hist
     core --> pill
     core <--> pipe
     pipe <--> flyout
     pipe <--> studio
+    pipe <--> widget
+    Collectors -. "without the daemon" .-> widget
 ```
 
 Using inbox **Perflib V2** (`advapi32.dll`), **`IOCTL_DISK_PERFORMANCE`**, **`D3DKMT`** (`gdi32.dll`), inline x86_64 **`cpuid`**, branchless **128-bit SSE2** pill compositing, linker **`/HEAP:65536,4096` + `/STACK:131072,4096`**, and **zero `nvml.dll`/`pdh.dll`/`d2d1.dll`/`dwrite.dll`/`D3D10Warp.dll`/`dxgi.dll`/`opengl32.dll`** in the background daemon cuts Private Bytes by **91.5%** (`31.09 MB → 2.63 MB`). Opening the Flyout or Studio lazily loads full `nvml.dll` inside `winperfwidget-ui.exe` for exact Watts, clocks, PCIe link width, and throttle reasons — and releases 100% of that memory the instant the window closes.
@@ -233,12 +247,13 @@ Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 60
 # Run unit tests
 cargo test
 
-# Build optimized static-CRT release binaries (tiny daemon + ephemeral UI)
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget
+# Build optimized static-CRT release binaries (tiny daemon + widget provider + ephemeral UI)
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
 cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
 
-# Verify zero non-inbox MSVC runtime DLL imports on both binaries
+# Verify zero non-inbox MSVC runtime DLL imports on all three binaries
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-widget.exe
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
 
 # Package unsigned Microsoft Store MSIX + .msixupload bundle
@@ -267,11 +282,12 @@ For Microsoft Partner Center submission notes (`runFullTrust` justification) and
 ├── .github/workflows/      # Windows CI, cache warmer & automated Microsoft Store release pipeline
 ├── docs/                   # Microsoft Store MSIX guide & README screenshots
 ├── icons/                  # Brand icon (.png, multi-size .ico, tray PNG, 32x32 RGBA)
-├── msix/                   # AppxManifest.xml template
+├── msix/                   # AppxManifest.xml template & widget picker screenshots
 ├── scripts/                # Icon generator, MSIX packager, PE import verifier & CI script
 ├── src/
 │   ├── telemetry/          # Zero-PDH/Zero-WMI collectors (Perflib V2/RAPL, D3DKMT, IOCTL disk, cpuid/SMBIOS/UEFI, NVML)
 │   ├── ui/                 # Ephemeral egui/glow Flyout, Studio dashboard, charts & 9 views (winperfwidget-ui.exe)
+│   ├── widget/             # Widgets board provider: engine, Adaptive Card & WinRT bindings (winperfwidget-widget.exe)
 │   └── win32/              # Daemon loop, SDF+SSE2 ARGB taskbar pill, tray & DWM helpers
 ├── build.rs                # Embedded Windows icon, version metadata & PerMonitorV2 manifest
 ├── CHANGELOG.md            # Release history

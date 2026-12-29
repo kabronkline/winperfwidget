@@ -7,7 +7,8 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_NOTIFY, KEY_SET_VALUE, REG_NOTIFY_CHANGE_LAST_SET, REG_SZ,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_SET_VALUE, REG_NOTIFY_CHANGE_LAST_SET,
+    REG_SZ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
@@ -147,6 +148,8 @@ const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes
 const DWM_KEY: &str = r"Software\Microsoft\Windows\DWM";
 const ACCENT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
 const THEMES_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes";
+const TASKBAR_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+const WIDGETS_POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Dsh";
 
 /// Reports changes to one registry key.
 struct KeyWatch {
@@ -192,8 +195,8 @@ impl Drop for KeyWatch {
     }
 }
 
-/// Theme values change a few times a day at most, so they are re-read only when one of the four
-/// registry keys behind them reports a change.
+/// Theme and taskbar settings change a few times a day at most, so they are re-read only when one
+/// of the registry keys behind them reports a change.
 pub struct SystemStateReader {
     /// Empty when any of the keys cannot be watched; the values are then read every time.
     watches: Vec<KeyWatch>,
@@ -205,7 +208,7 @@ unsafe impl Send for SystemStateReader {}
 
 impl SystemStateReader {
     pub fn new() -> Self {
-        Self::watching(&[PERSONALIZE_KEY, DWM_KEY, ACCENT_KEY, THEMES_KEY])
+        Self::watching(&[PERSONALIZE_KEY, DWM_KEY, ACCENT_KEY, THEMES_KEY, TASKBAR_KEY])
     }
 
     fn watching(paths: &[&str]) -> Self {
@@ -244,7 +247,8 @@ fn query_is_fullscreen() -> bool {
     }
 }
 
-fn query_theme_state() -> SystemStateSample {
+/// The theme and taskbar settings as they are now, without the values that change all the time.
+pub fn query_theme_state() -> SystemStateSample {
     let personalize = PERSONALIZE_KEY;
     let sys_light = reg_read_dword(HKEY_CURRENT_USER, personalize, "SystemUsesLightTheme")
         .map(|v| v != 0)
@@ -287,6 +291,10 @@ fn query_theme_state() -> SystemStateSample {
         _ => (adjust_rgb(accent_rgb, 1.25), adjust_rgb(accent_rgb, 0.78)),
     };
 
+    // Windows shows the button unless the user (0) or a policy (0) has turned it off.
+    let widgets_button = reg_read_dword(HKEY_CURRENT_USER, TASKBAR_KEY, "TaskbarDa") != Some(0)
+        && reg_read_dword(HKEY_LOCAL_MACHINE, WIDGETS_POLICY_KEY, "AllowNewsAndInterests") != Some(0);
+
     let theme_path = reg_read_string(
         HKEY_CURRENT_USER,
         THEMES_KEY,
@@ -301,6 +309,7 @@ fn query_theme_state() -> SystemStateSample {
         enable_transparency,
         shell_color_prevalence,
         titlebar_color_prevalence,
+        widgets_button,
         accent_rgb,
         accent_light_rgb,
         accent_dark_rgb,

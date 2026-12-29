@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
 
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     let mut list: Vec<MonitorInfo> = Vec::new();
@@ -98,6 +98,41 @@ pub fn taskbar_rect_for_monitor(mon: &MonitorInfo) -> (i32, i32, i32, i32) {
         let h = ((48.0 * (mon.dpi as f32 / 96.0)).round() as i32).max(36);
         (mon.x, mon.y + mon.height - h, mon.x + mon.width, mon.y + mon.height)
     }
+}
+
+/// The taskbar's own items that the pill has to keep clear of, in physical screen pixels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TaskbarItems {
+    /// Left and right edge of the Start button.
+    pub start: Option<(i32, i32)>,
+    /// Left edge of the tray.
+    pub tray: Option<i32>,
+}
+
+/// `None` when the monitor has no taskbar.
+///
+/// Explorer keeps a window for each of the two where it draws them. It also has one for the app
+/// icons, but that one ends far too early to be of use.
+pub fn taskbar_items(mon: &MonitorInfo) -> Option<TaskbarItems> {
+    let rect_of = |hwnd: HWND| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+        let on_monitor = r.left < mon.x + mon.width && r.right > mon.x && r.top < mon.y + mon.height && r.bottom > mon.y;
+        (on_monitor && r.right > r.left).then_some(r)
+    };
+    let class = if mon.primary { w!("Shell_TrayWnd") } else { w!("Shell_SecondaryTrayWnd") };
+    let mut bar = HWND::default();
+    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), bar, class, None) } {
+        bar = next;
+        if rect_of(bar).is_some() {
+            let item = |class| rect_of(unsafe { FindWindowExW(bar, HWND::default(), class, None) }.ok()?);
+            return Some(TaskbarItems {
+                start: item(w!("Start")).map(|r| (r.left, r.right)),
+                tray: item(w!("TrayNotifyWnd")).map(|r| r.left),
+            });
+        }
+    }
+    None
 }
 
 #[allow(dead_code)]

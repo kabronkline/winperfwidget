@@ -1,0 +1,298 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "body": [
+    {
+      "type": "Container",
+      "$when": "${paused == true}",
+      "height": "stretch",
+      "verticalContentAlignment": "center",
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "Monitoring is paused",
+          "wrap": true,
+          "horizontalAlignment": "center"
+        },
+        {
+          "type": "ColumnSet",
+          "columns": [
+            {
+              "type": "Column",
+              "width": "stretch"
+            },
+            {
+              "type": "Column",
+              "width": "auto",
+              "items": [
+                {
+                  "type": "ActionSet",
+                  "actions": [
+                    {
+                      "type": "Action.Execute",
+                      "title": "Resume",
+                      "verb": "resume"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "stretch"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "ColumnSet",
+      "$when": "${paused == false && $host.widgetSize == \"small\"}",
+      "spacing": "none",
+      "columns": [
+        {
+          "type": "Column",
+          "$data": "${cells}",
+          "$when": "${$index < 3}",
+          "width": "stretch",
+          "spacing": "small",
+          "selectAction": {
+            "type": "Action.Execute",
+            "title": "Open ${name} details",
+            "verb": "winperfwidget://tab/${tab}"
+          },
+          "items": [
+            {
+              "type": "TextBlock",
+              "text": "${name}",
+              "size": "small",
+              "isSubtle": true,
+              "spacing": "none"
+            },
+            {
+              "type": "TextBlock",
+              "text": "${value}",
+              "size": "large",
+              "weight": "bolder",
+              "color": "${color}",
+              "spacing": "none"
+            },
+            {
+              "type": "Image",
+              "url": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", light, dark)}",
+              "backgroundColor": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", lightPlate, darkPlate)}",
+              "altText": "${name} in the last minute",
+              "size": "stretch",
+              "spacing": "none"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Container",
+      "$when": "${paused == false && $host.widgetSize != \"small\"}",
+      "spacing": "none",
+      "items": [
+        {
+          "type": "ColumnSet",
+          "spacing": "none",
+          "columns": [
+            {
+              "type": "Column",
+              "$data": "${cells}",
+              "$when": "${$index < 2}",
+              "width": "stretch",
+              "spacing": "default",
+              "selectAction": {
+                "type": "Action.Execute",
+                "title": "Open ${name} details",
+                "verb": "winperfwidget://tab/${tab}"
+              },
+              "items": [
+                {
+                  "type": "ColumnSet",
+                  "spacing": "none",
+                  "columns": [
+                    {
+                      "type": "Column",
+                      "width": "auto",
+                      "items": [
+                        {
+                          "type": "TextBlock",
+                          "text": "${name}",
+                          "size": "small",
+                          "isSubtle": true
+                        }
+                      ]
+                    },
+                    {
+                      "type": "Column",
+                      "width": "stretch",
+                      "spacing": "small",
+                      "items": [
+                        {
+                          "type": "TextBlock",
+                          "text": "${note}",
+                          "size": "small",
+                          "isSubtle": true,
+                          "horizontalAlignment": "right"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "${value}",
+                  "size": "large",
+                  "weight": "bolder",
+                  "color": "${color}",
+                  "spacing": "none"
+                },
+                {
+                  "type": "Image",
+                  "url": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", light, dark)}",
+                  "backgroundColor": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", lightPlate, darkPlate)}",
+                  "altText": "${name} in the last minute",
+                  "size": "stretch",
+                  "spacing": "small"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "ColumnSet",
+          "spacing": "medium",
+          "columns": [
+            {
+              "type": "Column",
+              "$data": "${cells}",
+              "$when": "${$index >= 2}",
+              "width": "stretch",
+              "spacing": "default",
+              "selectAction": {
+                "type": "Action.Execute",
+                "title": "Open ${name} details",
+                "verb": "winperfwidget://tab/${tab}"
+              },
+              "items": [
+                {
+                  "type": "ColumnSet",
+                  "spacing": "none",
+                  "columns": [
+                    {
+                      "type": "Column",
+                      "width": "auto",
+                      "items": [
+                        {
+                          "type": "TextBlock",
+                          "text": "${name}",
+                          "size": "small",
+                          "isSubtle": true
+                        }
+                      ]
+                    },
+                    {
+                      "type": "Column",
+                      "width": "stretch",
+                      "spacing": "small",
+                      "items": [
+                        {
+                          "type": "TextBlock",
+                          "text": "${note}",
+                          "size": "small",
+                          "isSubtle": true,
+                          "horizontalAlignment": "right"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "${value}",
+                  "size": "large",
+                  "weight": "bolder",
+                  "color": "${color}",
+                  "spacing": "none"
+                },
+                {
+                  "type": "Image",
+                  "url": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", light, dark)}",
+                  "backgroundColor": "${if($host.hostTheme == \"light\" || $host.hostTheme == \"highcontrastlight\", lightPlate, darkPlate)}",
+                  "altText": "${name} in the last minute",
+                  "size": "stretch",
+                  "spacing": "small"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Container",
+      "$when": "${paused == false && $host.widgetSize == \"large\"}",
+      "spacing": "medium",
+      "selectAction": {
+        "type": "Action.Execute",
+        "title": "Open process details",
+        "verb": "winperfwidget://tab/processes"
+      },
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "Top processes",
+          "size": "small",
+          "isSubtle": true,
+          "spacing": "none"
+        },
+        {
+          "type": "ColumnSet",
+          "$data": "${processes}",
+          "spacing": "small",
+          "columns": [
+            {
+              "type": "Column",
+              "width": "stretch",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "${name}"
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "64px",
+              "spacing": "small",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "${memory}",
+                  "isSubtle": true,
+                  "horizontalAlignment": "right"
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "46px",
+              "spacing": "small",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "${cpu}",
+                  "horizontalAlignment": "right"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

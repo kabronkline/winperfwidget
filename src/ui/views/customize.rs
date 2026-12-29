@@ -241,7 +241,7 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
         ui.horizontal(|ui| {
             ui.label("Anchor:");
             for (a, lbl) in [
-                (PillAnchor::Left, "Left (Weather slot)"),
+                (PillAnchor::Left, "Left (Next to Weather)"),
                 (PillAnchor::CenterLeft, "Center-Left"),
                 (PillAnchor::Right, "Right (Near Tray)"),
                 (PillAnchor::Floating, "Floating (Drag anywhere)"),
@@ -285,6 +285,13 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.bg_opacity, 0.3..=1.0).text("Opacity")).changed();
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.offset_x, -200..=600).text("X offset")).changed();
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.offset_y, -20..=20).text("Y offset")).changed();
+        if app.config.pill.anchor != PillAnchor::Floating {
+            ui.label(
+                RichText::new("The pill keeps clear of Start, the Weather button and the tray. Where room is short it shows fewer readings.")
+                    .size(11.0)
+                    .color(palette.text_secondary),
+            );
+        }
         changed |= ui.checkbox(&mut app.config.pill.show_border, "Show crisp border").changed();
     });
 

@@ -53,7 +53,7 @@ impl FlyoutApp {
     }
 
     fn drain_ipc(&mut self, ctx: &egui::Context) {
-        while let Some(msg) = self.client.try_recv() {
+        while let Some(msg) = crate::ui::next_message(&self.client, ctx) {
             match msg {
                 ServerMsg::Init {
                     inventory,

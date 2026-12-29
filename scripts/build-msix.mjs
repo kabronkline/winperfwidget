@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
+// The same as CLASS_ID in src/widget/mod.rs.
+const widgetClassId = 'AE4A6268-837A-40B9-8D79-82D8B69F0A56';
+
 function parseArgs(argv) {
   const opts = {
     skipBuild: false,
@@ -88,6 +91,44 @@ function escapeXmlText(value) {
     .replace(/'/g, '&apos;');
 }
 
+// Lets the Widgets board start winperfwidget-widget.exe and offer its widget.
+function renderWidgetExtensions() {
+  const sizes = ['small', 'medium', 'large']
+    .map((size) => `<Capability><Size Name="${size}" /></Capability>`)
+    .join('\n                      ');
+  const screenshot = (theme) =>
+    `<Screenshots><Screenshot Path="assets\\WidgetScreenshot${theme}.png" DisplayAltText="CPU, memory, GPU and network charts" /></Screenshots>`;
+  return `<com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="app\\winperfwidget-widget.exe" DisplayName="WinPerfWidget widget">
+              <com:Class Id="${widgetClassId}" DisplayName="WinPerfWidget widget" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+        <uap3:Extension Category="windows.appExtension">
+          <uap3:AppExtension Name="com.microsoft.windows.widgets" Id="WinPerfWidget" DisplayName="WinPerfWidget" PublicFolder="Public">
+            <uap3:Properties>
+              <WidgetProvider>
+                <ProviderIcons><Icon Path="assets\\Square44x44Logo.png" /></ProviderIcons>
+                <Activation><CreateInstance ClassId="${widgetClassId}" /></Activation>
+                <Definitions>
+                  <Definition Id="SystemPerformance" DisplayName="System performance" Description="Live CPU, memory, GPU and network charts. The large size also lists the busiest processes." AllowMultiple="false">
+                    <Capabilities>
+                      ${sizes}
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons><Icon Path="assets\\Square44x44Logo.png" /></Icons>
+                      ${screenshot('Light')}
+                      <DarkMode>${screenshot('Dark')}</DarkMode>
+                    </ThemeResources>
+                  </Definition>
+                </Definitions>
+              </WidgetProvider>
+            </uap3:Properties>
+          </uap3:AppExtension>
+        </uap3:Extension>`;
+}
+
 function renderAppxManifest(opts) {
   const templatePath = path.join(rootDir, 'msix', 'appxmanifest.xml');
   const raw = fs.readFileSync(templatePath, 'utf8');
@@ -123,6 +164,7 @@ function renderAppxManifest(opts) {
         <desktop:Extension Category="windows.startupTask" Executable="app\\winperfwidget.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--background">
           <desktop:StartupTask TaskId="WinPerfWidgetStartup" Enabled="false" DisplayName="WinPerfWidget Taskbar Monitor" />
         </desktop:Extension>
+        ${renderWidgetExtensions()}
       </Extensions>`,
   };
 
@@ -171,6 +213,7 @@ function verifyMsixArchive(msixPath, expected) {
     'AppxManifest.xml',
     'app/winperfwidget.exe',
     'app/winperfwidget-ui.exe',
+    'app/winperfwidget-widget.exe',
     'assets/StoreLogo.png',
     'assets/Square44x44Logo.png',
     'assets/Square150x150Logo.png',
@@ -179,6 +222,8 @@ function verifyMsixArchive(msixPath, expected) {
     'assets/LargeTile.png',
     'assets/BadgeLogo.png',
     'assets/SplashScreen.png',
+    'assets/WidgetScreenshotLight.png',
+    'assets/WidgetScreenshotDark.png',
   ];
 
   const missingEntries = requiredEntries.filter((entry) => !entrySet.has(entry));
@@ -187,7 +232,7 @@ function verifyMsixArchive(msixPath, expected) {
   }
 
   const manifestChecks = [
-    { label: 'IgnorableNamespaces', pattern: /IgnorableNamespaces="uap uap3 uap10 desktop rescap"/ },
+    { label: 'IgnorableNamespaces', pattern: /IgnorableNamespaces="uap uap3 uap10 com desktop rescap"/ },
     { label: 'runFullTrust capability', pattern: /Name="runFullTrust"/ },
     {
       label: 'winperfwidget protocol',
@@ -200,6 +245,13 @@ function verifyMsixArchive(msixPath, expected) {
       pattern:
         /<desktop:Extension[^>]*uap10:Parameters="--background"[\s\S]*?<desktop:StartupTask[^>]*TaskId="WinPerfWidgetStartup"/,
     },
+    {
+      label: 'widget provider and the COM class that it names',
+      pattern: new RegExp(
+        `<com:Class\\s+Id="${widgetClassId}"[\\s\\S]*"com\\.microsoft\\.windows\\.widgets"[\\s\\S]*<CreateInstance\\s+ClassId="${widgetClassId}"`,
+      ),
+    },
+    { label: 'Windows App Runtime dependency', pattern: /<PackageDependency\s+Name="Microsoft\.WindowsAppRuntime\.2"/ },
     {
       label: `Identity Name="${expected.identityName}"`,
       pattern: new RegExp(`<Identity[^>]*Name="${escapeRegex(expected.identityName)}"`),
@@ -274,10 +326,13 @@ function main() {
   const displayName = 'WinPerfWidget';
 
   if (!opts.skipBuild) {
-    console.log('Building Pure Rust Windows winperfwidget.exe (daemon) and winperfwidget-ui.exe...');
+    console.log('Building Pure Rust Windows winperfwidget.exe (daemon), winperfwidget-widget.exe and winperfwidget-ui.exe...');
     runCommand(
       'cargo',
-      ['build', '--release', '--target', 'x86_64-pc-windows-msvc', '--no-default-features', '--bin', 'winperfwidget'],
+      [
+        'build', '--release', '--target', 'x86_64-pc-windows-msvc', '--no-default-features',
+        '--bin', 'winperfwidget', '--bin', 'winperfwidget-widget',
+      ],
       rootDir,
     );
     runCommand(
@@ -297,9 +352,11 @@ function main() {
   if (!exePath) {
     throw new Error(`winperfwidget.exe not found. Checked:\n  - ${exeCandidates.join('\n  - ')}`);
   }
-  const uiExePath = path.join(path.dirname(exePath), 'winperfwidget-ui.exe');
-  if (!fs.existsSync(uiExePath)) {
-    throw new Error(`winperfwidget-ui.exe not found alongside daemon at: ${uiExePath}`);
+  const otherExePaths = ['winperfwidget-ui.exe', 'winperfwidget-widget.exe'].map((name) =>
+    path.join(path.dirname(exePath), name),
+  );
+  for (const p of otherExePaths) {
+    if (!fs.existsSync(p)) throw new Error(`${path.basename(p)} not found alongside daemon at: ${p}`);
   }
 
   const stageDir = path.join(rootDir, 'release', 'msix-stage');
@@ -310,16 +367,20 @@ function main() {
   fs.mkdirSync(stageAssetsDir, { recursive: true });
 
   fs.copyFileSync(exePath, path.join(stageAppDir, 'winperfwidget.exe'));
-  fs.copyFileSync(uiExePath, path.join(stageAppDir, 'winperfwidget-ui.exe'));
+  for (const p of otherExePaths) {
+    fs.copyFileSync(p, path.join(stageAppDir, path.basename(p)));
+  }
 
   const appxAssetsSrc = path.join(rootDir, 'build-resources', 'appx');
   if (!fs.existsSync(appxAssetsSrc)) {
     console.log('Generating MSIX Store visual assets...');
     runCommand(process.execPath, [path.join(__dirname, 'generate-icons.mjs')], rootDir);
   }
-  for (const file of fs.readdirSync(appxAssetsSrc)) {
-    if (file.toLowerCase().endsWith('.png')) {
-      fs.copyFileSync(path.join(appxAssetsSrc, file), path.join(stageAssetsDir, file));
+  for (const dir of [appxAssetsSrc, path.join(rootDir, 'msix')]) {
+    for (const file of fs.readdirSync(dir)) {
+      if (file.toLowerCase().endsWith('.png')) {
+        fs.copyFileSync(path.join(dir, file), path.join(stageAssetsDir, file));
+      }
     }
   }
 
