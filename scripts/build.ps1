@@ -20,13 +20,13 @@ if (-not (Test-Path $vcvars)) {
 }
 
 $cmd = if ($Check) {
-    "cargo check --no-default-features --bin winperfwidget && cargo check --features ui --bin winperfwidget-ui"
+    "cargo check --no-default-features --bin winperfwidget --bin winperfwidget-widget && cargo check --features ui --bin winperfwidget-ui"
 } elseif ($Test) {
     "cargo test"
 } elseif ($Release) {
-    "cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget && cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui"
+    "cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget && cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui"
 } else {
-    "cargo build --no-default-features --bin winperfwidget && cargo build --features ui --bin winperfwidget-ui"
+    "cargo build --no-default-features --bin winperfwidget --bin winperfwidget-widget && cargo build --features ui --bin winperfwidget-ui"
 }
 
 if (Test-Path $vcvars) {

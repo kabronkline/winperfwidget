@@ -17,14 +17,14 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, tip: &str) -> Self {
         let hicon = create_waveform_icon();
         let mut tray = Self {
             hwnd,
             hicon,
             added: false,
         };
-        tray.add();
+        tray.add(tip);
         tray
     }
 
@@ -44,13 +44,12 @@ impl TrayIcon {
         nid
     }
 
-    fn add(&mut self) {
-        unsafe {
-            let nid = self.make_nid("WinPerfWidget — Starting...");
-            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                self.added = true;
-            }
-        }
+    /// Adds the icon. The shell refuses an icon it already has, so that one is updated instead.
+    pub fn add(&mut self, tip: &str) {
+        let nid = self.make_nid(tip);
+        self.added = unsafe {
+            Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+        };
     }
 
     pub fn update_tooltip(&self, tip: &str) {

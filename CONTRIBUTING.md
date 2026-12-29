@@ -13,12 +13,13 @@ Thank you for your interest in contributing to **WinPerfWidget**! This project i
 # Run unit tests
 cargo test
 
-# Build optimized static-CRT release binaries (tiny daemon + ephemeral UI)
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget
+# Build optimized static-CRT release binaries (tiny daemon + widget provider + ephemeral UI)
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
 cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
 
-# Verify zero non-inbox MSVC runtime DLL imports on both binaries
+# Verify zero non-inbox MSVC runtime DLL imports on all three binaries
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-widget.exe
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
 
 # Package MSIX for Microsoft Store

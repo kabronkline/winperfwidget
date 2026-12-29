@@ -2,25 +2,27 @@
 //!
 //! Draws directly into a 32-bit premultiplied BGRA `CreateDIBSection` (~45 KB for 316×36)
 //! with analytical SDF anti-aliasing for rounded rects, sparklines, bars, and ring gauges,
-//! plus grayscale anti-aliased GDI `DrawTextW` composited cleanly via Porter-Duff source-over.
+//! plus GDI text, whose ClearType samples are averaged to gray and composited via Porter-Duff
+//! source-over.
 
 use crate::config::{
     find_preset, parse_hex_rgb, AppConfig, PillAnchor, PillMetricKind, PillMetricStyle, ThemeMode,
 };
 use crate::format::{format_net_compact, format_temp};
 use crate::model::{MonitorInfo, TelemetrySample};
-use crate::win32::dwm::taskbar_rect_for_monitor;
+use crate::telemetry::system_state::query_theme_state;
+use crate::win32::dwm::{taskbar_items, taskbar_rect_for_monitor, TaskbarItems};
 use std::collections::VecDeque;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     ExtTextOutW, GetGlyphIndicesW, GetTextExtentExPointI, SelectObject, SetBkMode, SetTextColor,
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, ETO_CLIPPED, ETO_GLYPH_INDEX, FF_DONTCARE, FW_NORMAL,
-    FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, ETO_CLIPPED, ETO_GLYPH_INDEX, FF_DONTCARE,
+    FW_NORMAL, FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS, HBITMAP, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect, SetWindowPos,
@@ -326,6 +328,57 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// Room between the ends of the pill and its readings, at 100 % scaling.
+const PAD_X: f32 = 8.0;
+
+/// Moves the pill off the taskbar's own items. Takes its wanted left edge and returns the one to
+/// use, with the number of readings that fit there.
+///
+/// `width` is the pill's width for a number of readings, `bar` the left and right end of the taskbar.
+fn clear_of_items(
+    wanted: i32,
+    readings: usize,
+    width: impl Fn(usize) -> i32,
+    (left, right): (i32, i32),
+    items: TaskbarItems,
+    widgets_button: bool,
+    scale: f32,
+) -> (i32, usize) {
+    let px = |v: f32| (v * scale).round() as i32;
+    // The Widgets button has the same width whatever the weather. It has no window to ask.
+    let (slot, gap) = (px(160.0), px(6.0));
+    let widgets = if widgets_button { slot + gap } else { 0 };
+    let right_end = items.tray.map_or(right, |tray| tray - gap);
+
+    let left_aligned = items.start.is_some_and(|(start, _)| start - left < slot / 2);
+    let rooms = match items.start {
+        // Here the Widgets button is next to the tray. The app icons end at an unknown place.
+        Some((_, end)) if left_aligned => [Some((end + gap, right_end - widgets)), None],
+        // Centred items end as far from the right as they start from the left.
+        Some((start, _)) => {
+            [Some((left + widgets, start - gap)), Some((right - (start - left) + gap, right_end))]
+        }
+        None => [Some((left + widgets, right_end)), None],
+    };
+
+    let (w, middle) = (width(readings), wanted + width(readings) / 2);
+    let rooms = rooms.into_iter().flatten();
+    if rooms.clone().any(|(from, to)| wanted >= from && wanted + w <= to) {
+        return (wanted, readings);
+    }
+    // The nearest room with space for at least one reading, or else the wanted place after all.
+    rooms
+        .filter_map(|(from, to)| {
+            let n = (1..=readings).rev().find(|&n| width(n) <= to - from)?;
+            let last = to - width(n);
+            // The app icons of a left-aligned taskbar grow towards the pill, so it keeps away.
+            let x = if left_aligned { last } else { wanted.clamp(from, last) };
+            Some(((from - middle).max(middle - to).max(0), (x, n)))
+        })
+        .min_by_key(|&(distance, _)| distance)
+        .map_or((wanted, readings), |(_, place)| place)
+}
+
 pub struct PillWindow {
     pub hwnd: HWND,
     mem_dc: HDC,
@@ -364,10 +417,19 @@ unsafe fn make_font(px_height: i32, semibold: bool) -> HFONT {
         DEFAULT_CHARSET.0 as u32,
         OUT_DEFAULT_PRECIS.0 as u32,
         CLIP_DEFAULT_PRECIS.0 as u32,
-        ANTIALIASED_QUALITY.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
         FF_DONTCARE.0 as u32,
         w!("Segoe UI"),
     )
+}
+
+/// How much of a pixel the text covers, from the white-on-black text drawing.
+///
+/// ClearType samples every pixel at three places side by side. Their mean is a much finer gray than
+/// GDI's own gray anti-aliasing, and has no colored fringes on OLED or rotated screens.
+#[inline]
+fn coverage(px: &[u8]) -> u8 {
+    ((px[0] as u16 + px[1] as u16 + px[2] as u16 + 1) / 3) as u8
 }
 
 /// Draws one left-aligned, vertically centred line, ending in an ellipsis when it does not fit.
@@ -510,7 +572,7 @@ impl PillWindow {
                 let _ = DeleteObject(self.font_label);
             }
             self.font_value = make_font((12.5 * scale).round() as i32, true);
-            self.font_label = make_font((9.5 * scale).round() as i32, false);
+            self.font_label = make_font((11.0 * scale).round() as i32, false);
             self.font_dpi_scale_x100 = key;
         }
     }
@@ -615,10 +677,10 @@ impl PillWindow {
                 let mut x = bx0;
                 while x + 4 <= bx1 {
                     let idx = (row_off + x as usize) * 4;
-                    let m0 = mask_ro[idx].max(mask_ro[idx + 1]).max(mask_ro[idx + 2]);
-                    let m1 = mask_ro[idx + 4].max(mask_ro[idx + 5]).max(mask_ro[idx + 6]);
-                    let m2 = mask_ro[idx + 8].max(mask_ro[idx + 9]).max(mask_ro[idx + 10]);
-                    let m3 = mask_ro[idx + 12].max(mask_ro[idx + 13]).max(mask_ro[idx + 14]);
+                    let m0 = coverage(&mask_ro[idx..idx + 4]);
+                    let m1 = coverage(&mask_ro[idx + 4..idx + 8]);
+                    let m2 = coverage(&mask_ro[idx + 8..idx + 12]);
+                    let m3 = coverage(&mask_ro[idx + 12..idx + 16]);
                     if (m0 | m1 | m2 | m3) == 0 {
                         x += 4;
                         continue;
@@ -654,7 +716,7 @@ impl PillWindow {
                 }
                 for rx in x..bx1 {
                     let idx = (row_off + rx as usize) * 4;
-                    let cov_u8 = mask_ro[idx].max(mask_ro[idx + 1]).max(mask_ro[idx + 2]);
+                    let cov_u8 = coverage(&mask_ro[idx..idx + 4]);
                     if cov_u8 > 0 {
                         canvas.blend_pixel(rx, y, color, cov_u8 as f32 / 255.0);
                     }
@@ -666,7 +728,7 @@ impl PillWindow {
             let row_off = (y * self.dib_w) as usize;
             for x in bx0..bx1 {
                 let idx = (row_off + x as usize) * 4;
-                let cov_u8 = mask_ro[idx].max(mask_ro[idx + 1]).max(mask_ro[idx + 2]);
+                let cov_u8 = coverage(&mask_ro[idx..idx + 4]);
                 if cov_u8 > 0 {
                     canvas.blend_pixel(x, y, color, cov_u8 as f32 / 255.0);
                 }
@@ -695,12 +757,19 @@ impl PillWindow {
         push(&mut self.disk_hist, max_disk);
     }
 
-    pub fn compute_rect(&self, cfg: &AppConfig, monitors: &[MonitorInfo]) -> (i32, i32, i32, i32) {
+    /// Where the pill goes, and how many of its readings fit there.
+    pub fn compute_rect(
+        &self,
+        cfg: &AppConfig,
+        monitors: &[MonitorInfo],
+        widgets_button: bool,
+    ) -> ((i32, i32, i32, i32), usize) {
+        let readings = cfg.pill.metrics.iter().filter(|m| m.enabled).count().max(1);
         let mon = monitors
             .get(cfg.pill.monitor_index)
             .or_else(|| monitors.first());
         let Some(mon) = mon else {
-            return (16, 1000, 16 + cfg.pill.width, 1000 + cfg.pill.height);
+            return ((16, 1000, 16 + cfg.pill.width, 1000 + cfg.pill.height), readings);
         };
         let scale = mon.dpi as f32 / 96.0;
         let w = ((cfg.pill.width as f32) * scale).round() as i32;
@@ -711,7 +780,7 @@ impl PillWindow {
         if cfg.pill.anchor == PillAnchor::Floating {
             let x = cfg.pill.floating_x.clamp(mon.x, (mon.x + mon.width - w).max(mon.x));
             let y = cfg.pill.floating_y.clamp(mon.y, (mon.y + mon.height - h).max(mon.y));
-            return (x, y, x + w, y + h);
+            return ((x, y, x + w, y + h), readings);
         }
 
         let y = tt + (tb_h - h) / 2 + cfg.pill.offset_y;
@@ -722,7 +791,17 @@ impl PillWindow {
             PillAnchor::Floating => cfg.pill.floating_x,
         };
         let x = x.clamp(mon.x, (mon.x + mon.width - w).max(mon.x));
-        (x, y, x + w, y + h)
+        let items = match taskbar_items(mon) {
+            Some(items) if tr - tl > tb_h => items,
+            // Explorer is restarting. The pill stays where it was.
+            None if mon.primary => TaskbarItems::default(),
+            // An upright taskbar, or a further screen without one.
+            _ => return ((x, y, x + w, y + h), readings),
+        };
+        let edges = 2.0 * PAD_X * scale;
+        let width = |n: usize| (edges + (w as f32 - edges) * n as f32 / readings as f32).round() as i32;
+        let (x, readings) = clear_of_items(x, readings, width, (tl, tr), items, widgets_button, scale);
+        ((x, y, x + width(readings), y + h), readings)
     }
 
     pub fn set_visible(&mut self, show: bool) {
@@ -809,7 +888,17 @@ impl PillWindow {
         sample: Option<&TelemetrySample>,
         monitors: &[MonitorInfo],
     ) {
-        let (x, y, right, bottom) = self.compute_rect(cfg, monitors);
+        // Without a sample, which is only so at launch, the settings are read here, so that the
+        // pill shows up in its final place and colors.
+        let at_launch;
+        let sys = match sample {
+            Some(s) => &s.system,
+            None => {
+                at_launch = query_theme_state();
+                &at_launch
+            }
+        };
+        let ((x, y, right, bottom), readings) = self.compute_rect(cfg, monitors, sys.widgets_button);
         let w = (right - x).max(60);
         let h = (bottom - y).max(24);
         self.last_rect = (x, y, right, bottom);
@@ -825,8 +914,6 @@ impl PillWindow {
             .unwrap_or(1.0);
         self.ensure_fonts(scale);
 
-        let default_sys = crate::model::SystemStateSample::default();
-        let sys = sample.map(|s| &s.system).unwrap_or(&default_sys);
         let is_dark = match cfg.theme.mode {
             ThemeMode::Auto => !sys.system_light_theme,
             ThemeMode::Light => false,
@@ -866,7 +953,7 @@ impl PillWindow {
         }
 
         let (bg, border, text_primary, text_secondary, sep_color, track_color) = if is_dark {
-            let alpha = if self.hovered { (eff_opacity + 0.14).min(0.98) } else { eff_opacity };
+            let alpha = if self.hovered { eff_opacity + 0.14 } else { eff_opacity };
             let bg = if is_crit {
                 Rgba::from_u8(92, 24, 34, alpha)
             } else if is_warn {
@@ -898,7 +985,7 @@ impl PillWindow {
                 Rgba::from_u8(255, 255, 255, 0.16),
             )
         } else {
-            let alpha = if self.hovered { (eff_opacity + 0.12).min(0.98) } else { eff_opacity };
+            let alpha = if self.hovered { eff_opacity + 0.12 } else { eff_opacity };
             let bg = if is_crit {
                 Rgba::from_u8(254, 226, 226, alpha)
             } else if is_warn {
@@ -952,9 +1039,9 @@ impl PillWindow {
                 cfg.pill.show_border.then_some((border, 1.0 * scale)),
             );
 
-            let active_metrics: Vec<_> = cfg.pill.metrics.iter().filter(|m| m.enabled).collect();
+            let active_metrics: Vec<_> = cfg.pill.metrics.iter().filter(|m| m.enabled).take(readings).collect();
             let count = active_metrics.len().max(1);
-            let pad_x = 8.0 * scale;
+            let pad_x = PAD_X * scale;
             let usable_w = (fw - pad_x * 2.0).max(20.0 * scale);
             let seg_w = usable_w / count as f32;
 
@@ -983,6 +1070,7 @@ impl PillWindow {
                 let accent = Rgba::from_hex(hex, 1.0);
                 let accent_fill = Rgba::from_hex(hex, 0.28);
 
+                let mut upload = None;
                 let (val_text, pct, hist): (String, f32, Option<&VecDeque<f32>>) = match sample {
                     None => ("--".to_string(), 0.0, None),
                     Some(s) => match mc.kind {
@@ -1021,12 +1109,8 @@ impl PillWindow {
                         PillMetricKind::Network => {
                             let recv: f64 = s.network.iter().map(|n| n.recv_bps).sum();
                             let send: f64 = s.network.iter().map(|n| n.send_bps).sum();
-                            let txt = format!(
-                                "↓{} ↑{}",
-                                format_net_compact(recv, cfg.telemetry.net_unit),
-                                format_net_compact(send, cfg.telemetry.net_unit)
-                            );
-                            (txt, 0.0, None)
+                            upload = Some(format!("↑{}", format_net_compact(send, cfg.telemetry.net_unit)));
+                            (format!("↓{}", format_net_compact(recv, cfg.telemetry.net_unit)), 0.0, None)
                         }
                     },
                 };
@@ -1100,25 +1184,37 @@ impl PillWindow {
 
                 let text_x0 = tx.round() as i32;
                 let text_x1 = (sx + seg_w - 2.0 * scale).round().max(tx + 20.0 * scale) as i32;
-                if mc.show_label && mc.kind != PillMetricKind::Network {
+                // Download and upload rarely fit side by side, so they share the two lines.
+                let two_lines = match &upload {
+                    Some(up) => Some((
+                        (val_text.as_str(), text_primary),
+                        (up.as_str(), 0.42, self.font_label),
+                    )),
+                    None if mc.show_label && mc.kind != PillMetricKind::Network => Some((
+                        (mc.kind.label(), text_secondary),
+                        (val_text.as_str(), 0.36, self.font_value),
+                    )),
+                    None => None,
+                };
+                if let Some(((upper, upper_color), (lower, lower_top, lower_font))) = two_lines {
                     self.draw_text_composited(
                         &mut canvas,
-                        mc.kind.label(),
+                        upper,
                         text_x0,
                         (1.5 * scale).round() as i32,
                         text_x1,
                         (fh * 0.44).round() as i32,
                         self.font_label,
-                        text_secondary,
+                        upper_color,
                     );
                     self.draw_text_composited(
                         &mut canvas,
-                        &val_text,
+                        lower,
                         text_x0,
-                        (fh * 0.36).round() as i32,
+                        (fh * lower_top).round() as i32,
                         text_x1,
                         (fh - 1.5 * scale).round() as i32,
-                        self.font_value,
+                        lower_font,
                         text_primary,
                     );
                 } else {
@@ -1188,6 +1284,77 @@ impl Drop for PillWindow {
             }
             if !self.hwnd.0.is_null() {
                 let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default pill at 100 % scaling: 316 pixels for its four readings.
+    fn width(readings: usize) -> i32 {
+        16 + 75 * readings as i32
+    }
+
+    fn place(wanted: i32, screen: i32, start: i32, widgets_button: bool) -> (i32, usize) {
+        let items = TaskbarItems { start: Some((start, start + 45)), tray: Some(screen - 274) };
+        clear_of_items(wanted, 4, width, (0, screen), items, widgets_button, 1.0)
+    }
+
+    #[test]
+    fn test_pill_keeps_clear_of_the_taskbar_items() {
+        // Measured on a 3440 pixel wide screen: Weather button 6-158, Start 1300, last app 2141.
+        assert_eq!(place(10, 3440, 1300, true), (166, 4));
+        assert_eq!(place(10, 3440, 1300, false), (10, 4), "nothing is there without the Weather button");
+        for free in [166, 400, 978, 2146, 2844] {
+            assert_eq!(place(free, 3440, 1300, true), (free, 4), "a free place must be kept");
+        }
+        assert_eq!(place(1100, 3440, 1300, true), (978, 4), "in front of Start");
+        assert_eq!(place(1900, 3440, 1300, true), (2146, 4), "behind the app icons");
+        assert_eq!(place(2879, 3440, 1300, true), (2844, 4), "in front of the tray");
+
+        // The second screen starts elsewhere, is scaled to 150 % and has no window for the tray.
+        let items = TaskbarItems { start: Some((4640, 4708)), tray: None };
+        let wide = |n: usize| 24 + 113 * n as i32;
+        assert_eq!(clear_of_items(3455, 4, wide, (3440, 7280), items, true, 1.5), (3440 + 249, 4));
+        // Without any window to ask only the Weather button is known.
+        assert_eq!(clear_of_items(10, 4, width, (0, 1920), TaskbarItems::default(), true, 1.0), (166, 4));
+    }
+
+    #[test]
+    fn test_pill_shows_fewer_readings_where_room_is_short() {
+        assert_eq!(place(10, 1280, 488, true), (166, 4));
+        assert_eq!(place(10, 1280, 487, true), (166, 3));
+        assert_eq!(place(10, 1280, 263, true), (166, 1));
+        // No room anywhere, so it stays where it was asked to be.
+        assert_eq!(place(10, 1280, 262, true), (10, 4));
+        assert_eq!(place(10, 1280, 262, false), (10, 3), "there is room without the Weather button");
+    }
+
+    #[test]
+    fn test_pill_goes_to_the_tray_on_a_left_aligned_taskbar() {
+        assert_eq!(place(10, 1920, 0, false), (1920 - 274 - 6 - 316, 4));
+        assert_eq!(place(10, 1920, 0, true), (1920 - 274 - 6 - 166 - 316, 4), "Weather is there as well");
+        assert_eq!(place(700, 1920, 0, true), (700, 4), "a place chosen by hand must be kept");
+    }
+
+    #[test]
+    fn test_pill_never_covers_an_item_it_could_avoid() {
+        for screen in [1280, 1366, 1920, 3440] {
+            for start in (0..screen / 2).step_by(11) {
+                for wanted in (0..screen - 316).step_by(23) {
+                    let (x, n) = place(wanted, screen, start, true);
+                    assert!((1..=4).contains(&n));
+                    if (x, n) == (wanted, 4) || start < 80 {
+                        continue;
+                    }
+                    let (end, last_app) = (x + width(n), screen - start);
+                    let left = x >= 158 && end <= start;
+                    let right = x >= last_app && end <= screen - 274;
+                    assert!(left || right, "{screen} {start} {wanted}: {x}-{end}");
+                }
             }
         }
     }

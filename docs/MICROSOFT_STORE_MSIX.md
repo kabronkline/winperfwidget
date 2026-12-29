@@ -24,12 +24,13 @@ Configure these values on your reserved **WinPerfWidget** product in [Microsoft 
 ## 2. Building Locally
 
 ```powershell
-# 1. Build static-CRT release binaries (tiny daemon + ephemeral UI)
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget
+# 1. Build static-CRT release binaries (tiny daemon + widget provider + ephemeral UI)
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
 cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
 
-# 2. Verify zero forbidden MSVC runtime DLL imports on both binaries
+# 2. Verify zero forbidden MSVC runtime DLL imports on all three binaries
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-widget.exe
 powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
 
 # 3. Package unsigned MSIX & Partner Center .msixupload bundle
@@ -59,6 +60,16 @@ Outputs:
 powershell -ExecutionPolicy Bypass -File scripts\test-msix-local.ps1
 ```
 
+### Trying the Widget in the Widgets Board (Dev Only)
+With Developer Mode on, Windows installs the unpacked package without a certificate. The other name keeps it apart from the Store version.
+```powershell
+node scripts/build-msix.mjs --skip-build --skip-upload-bundle --identity-name=KabronKline.WinPerfWidget.Dev
+Add-AppxPackage -Register release\msix-stage\AppxManifest.xml
+
+# Pin "System performance" in the board (Win+W, "Add widgets"). When done:
+Get-AppxPackage KabronKline.WinPerfWidget.Dev | Remove-AppxPackage
+```
+
 ---
 
 ## 4. Partner Center Certification Notes (`runFullTrust`)
@@ -73,12 +84,14 @@ Why runFullTrust is required:
 2. It uses standard documented user-mode Windows APIs (PDH, GlobalMemoryStatusEx, GetPerformanceInfo, GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GetIfTable2, GetSystemPowerStatus, and optional nvml.dll) plus read-only local shared-memory bridges (HWiNFO64 / AIDA64) if the user enables them.
 3. No kernel drivers, no global input hooks, no privilege elevation (runs asInvoker), no ads, and zero outbound network requests.
 4. On first launch, the full Performance & History Studio window opens automatically alongside the taskbar pill. StartupTask (WinPerfWidgetStartup) is disabled by default (Enabled="false") so the user explicitly opts in via Windows Startup Apps.
+5. The package has a widget for the Windows 11 Widgets board. Its provider (winperfwidget-widget.exe) is an out-of-process COM server that Windows starts for the board. It takes readings only while the board shows the widget, and ends a minute later.
 
 How reviewers can test the app:
 1. Launch WinPerfWidget — the taskbar pill appears and the full Performance & History Studio opens on first launch.
 2. Click the taskbar pill to toggle the compact flyout, or browse Overview, CPU, Memory, Disk, Network, GPU, Sensors & Firmware, History & Compare, Processes, and Customize tabs.
 3. Deep links such as winperfwidget://tab/sensors open directly to the requested tab.
-4. Right-click the taskbar pill or system tray icon and choose "Quit WinPerfWidget" to exit cleanly.
+4. On Windows 11, open the Widgets board (Win+W), choose "Add widgets" and pin "System performance". It shows live CPU, memory, GPU and network charts in three sizes, and a click on a chart opens it in the Performance & History Studio.
+5. Right-click the taskbar pill or system tray icon and choose "Quit WinPerfWidget" to exit cleanly.
 ```
 
 ---

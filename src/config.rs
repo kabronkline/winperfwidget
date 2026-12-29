@@ -2,9 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Raised whenever saved settings have to be changed on loading; see [`AppConfig::migrated`].
+const CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Missing in files from before the first change, which then count as version 0.
+    #[serde(default)]
+    pub version: u32,
     pub pill: PillConfig,
     pub theme: ThemeConfig,
     pub charts: ChartsConfig,
@@ -13,6 +19,22 @@ pub struct AppConfig {
     pub dashboard: DashboardConfig,
     pub alerts: AlertsConfig,
     pub profiles: Vec<WorkspaceProfile>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            pill: PillConfig::default(),
+            theme: ThemeConfig::default(),
+            charts: ChartsConfig::default(),
+            telemetry: TelemetryConfig::default(),
+            flyout: FlyoutConfig::default(),
+            dashboard: DashboardConfig::default(),
+            alerts: AlertsConfig::default(),
+            profiles: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +163,7 @@ impl Default for PillConfig {
             width: 316,
             height: 36,
             corner_radius: 8.0,
-            bg_opacity: 0.78,
+            bg_opacity: 1.0,
             show_border: true,
             open_on_hover: false,
             hover_delay_ms: 300,
@@ -927,7 +949,6 @@ impl AppConfig {
                 self.apply_preset("cyber-telemetry");
                 self.pill.width = 330;
                 self.pill.height = 38;
-                self.pill.bg_opacity = 0.85;
                 self.pill.auto_hide_fullscreen = true;
                 self.pill.metrics = vec![
                     PillMetricConfig { kind: PillMetricKind::Gpu, enabled: true, style: PillMetricStyle::Bars, show_label: true, custom_color: None },
@@ -1014,7 +1035,21 @@ impl AppConfig {
     }
 
     pub fn import_json(json: &str) -> Result<Self, String> {
-        serde_json::from_str::<Self>(json).map_err(|e| e.to_string())
+        serde_json::from_str::<Self>(json).map(Self::migrated).map_err(|e| e.to_string())
+    }
+
+    /// Brings settings that an older version has saved up to date.
+    fn migrated(mut self) -> Self {
+        if self.version < 1 {
+            // Every value is saved, so the old default has to be told from a choice by its number.
+            let old_default = 0.78;
+            let pills = self.profiles.iter_mut().map(|p| &mut p.snapshot.pill);
+            for pill in pills.chain([&mut self.pill]).filter(|p| p.bg_opacity == old_default) {
+                pill.bg_opacity = PillConfig::default().bg_opacity;
+            }
+        }
+        self.version = CONFIG_VERSION;
+        self
     }
 }
 
@@ -1032,7 +1067,7 @@ pub fn config_path(dir: &Path) -> PathBuf {
 pub fn load_config_from(dir: &Path) -> AppConfig {
     let path = config_path(dir);
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(cfg) = AppConfig::import_json(&raw) {
             return cfg;
         }
     }
@@ -1079,6 +1114,27 @@ mod tests {
         assert_eq!(cfg.theme.preset_id, "win11-dark");
         assert_eq!(cfg.telemetry.poll_interval_ms, 1000);
         assert!(!cfg.pill.metrics.is_empty());
+    }
+
+    #[test]
+    fn test_old_default_opacity_becomes_solid_once() {
+        let load = |json: &str| AppConfig::import_json(json).unwrap();
+        // Written by 1.0.1 without anyone touching the slider, and with a chosen value.
+        assert_eq!(load(r#"{"pill": {"bg_opacity": 0.78}}"#).pill.bg_opacity, 1.0);
+        assert_eq!(load(r#"{"pill": {"bg_opacity": 0.6}}"#).pill.bg_opacity, 0.6);
+
+        let mut old = AppConfig { version: 0, ..Default::default() };
+        old.pill.bg_opacity = 0.78;
+        old.save_custom_profile("Mine".into());
+        old.pill.bg_opacity = 0.5;
+        let loaded = load(&old.export_json().unwrap());
+        assert_eq!(loaded.pill.bg_opacity, 0.5);
+        assert_eq!(loaded.profiles[0].snapshot.pill.bg_opacity, 1.0);
+
+        // From then on 0.78 is a choice like any other.
+        let mut chosen = loaded;
+        chosen.pill.bg_opacity = 0.78;
+        assert_eq!(load(&chosen.export_json().unwrap()).pill.bg_opacity, 0.78);
     }
 
     #[test]
