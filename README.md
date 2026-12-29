@@ -215,7 +215,7 @@ Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 60
 | **Resident Threads / OS Handles** | 13 / 331 | **6 / 180** | **−54% / −46%** |
 | **Daemon PE Imports** | 22 DLLs | **11 DLLs** | **−50%** |
 | **Idle Daemon CPU** *(system-wide)* | ~0.04% | **~0.01%** | **−75%** |
-| **On-Demand UI (`winperfwidget-ui.exe`, Private WS)** | ~68–76 MB *(v1.2.0)* | **~17–22 MB** *(after v1.2.0)* | **−75%**, *0 MB when closed* |
+| **On-Demand UI (`winperfwidget-ui.exe`, Private WS)** | ~68–76 MB *(v1.2.0)* | **~17–22 MB** *(v1.2.1)* | **−75%**, *0 MB when closed* |
 
 ---
 
