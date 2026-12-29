@@ -259,6 +259,9 @@ pub struct GpuSample {
     #[serde(default)]
     pub temp_shutdown_c: Option<f32>,
     pub power_w: Option<f32>,
+    /// Share of the power that the card is made for. Windows knows it for every maker.
+    #[serde(default)]
+    pub power_pct: Option<f32>,
     pub power_limit_w: Option<f32>,
     pub core_clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,
@@ -275,6 +278,9 @@ pub struct GpuSample {
     pub decoder_pct: Option<f32>,
     pub pcie_tx_kbps: Option<u64>,
     pub pcie_rx_kbps: Option<u64>,
+    /// Load of the link to the card.
+    #[serde(default)]
+    pub pcie_pct: Option<f32>,
     #[serde(default)]
     pub pcie_gen_cur: Option<u32>,
     #[serde(default)]

@@ -2,6 +2,9 @@ use crate::config::{find_preset, parse_hex_rgb, AppConfig, FontChoice, SurfaceSt
 use crate::model::SystemStateSample;
 use egui::{Color32, FontData, FontDefinitions, FontFamily, Rounding, Stroke, Visuals};
 use std::fs;
+use std::os::windows::io::AsRawHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedPalette {
@@ -158,10 +161,10 @@ pub fn load_windows_fonts(ctx: &egui::Context, choice: FontChoice) {
     };
 
     for path in candidates {
-        if let Ok(bytes) = fs::read(path) {
+        if let Some(bytes) = map_file(path) {
             fonts
                 .font_data
-                .insert("win_primary".to_owned(), FontData::from_owned(bytes));
+                .insert("win_primary".to_owned(), FontData::from_static(bytes));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -178,10 +181,10 @@ pub fn load_windows_fonts(ctx: &egui::Context, choice: FontChoice) {
         }
     }
 
-    if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\consola.ttf") {
+    if let Some(bytes) = map_file(r"C:\Windows\Fonts\consola.ttf") {
         fonts
             .font_data
-            .insert("win_mono".to_owned(), FontData::from_owned(bytes));
+            .insert("win_mono".to_owned(), FontData::from_static(bytes));
         fonts
             .families
             .entry(FontFamily::Monospace)
@@ -242,4 +245,17 @@ pub fn card_frame(palette: &ResolvedPalette) -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, palette.border))
         .rounding(Rounding::same(8.0))
         .inner_margin(egui::Margin::same(12.0))
+}
+
+/// Makes a file readable for as long as the program runs. Windows reads only the parts that are used, and
+/// shares them with other programs, where a copy would be the program's own memory.
+fn map_file(path: &str) -> Option<&'static [u8]> {
+    let file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    unsafe {
+        let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(mapping);
+        (!view.Value.is_null()).then(|| std::slice::from_raw_parts(view.Value as *const u8, len))
+    }
 }

@@ -203,7 +203,7 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
                     &match (gs.power_w, gs.power_limit_w) {
                         (Some(w), Some(l)) => format!("{:.1} / {:.0} W", w, l),
                         (Some(w), None) => format!("{:.1} W", w),
-                        _ => "—".into(),
+                        _ => gs.power_pct.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into()),
                     },
                 );
             });
@@ -243,10 +243,10 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
                 });
                 spec_row(ui, palette, "Mem controller:", &format!("{:.0}%", gs.mem_ctrl_pct));
                 spec_row(ui, palette, "Power state:", gs.p_state.as_deref().unwrap_or("—"));
-                spec_row(ui, palette, "PCIe TX / RX:", &match (gs.pcie_tx_kbps, gs.pcie_rx_kbps) {
-                    (Some(tx), Some(rx)) => format!("{} / {} KB/s", tx, rx),
-                    _ => "—".into(),
-                });
+                match (gs.pcie_tx_kbps, gs.pcie_rx_kbps) {
+                    (Some(tx), Some(rx)) => spec_row(ui, palette, "PCIe TX / RX:", &format!("{} / {} KB/s", tx, rx)),
+                    _ => spec_row(ui, palette, "PCIe load:", &gs.pcie_pct.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into())),
+                }
                 spec_row(ui, palette, "Throttle reasons:", &if gs.throttle_reasons.is_empty() {
                     "None".to_string()
                 } else {

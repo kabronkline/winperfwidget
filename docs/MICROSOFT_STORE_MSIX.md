@@ -81,7 +81,7 @@ Paste into **Notes for certification** when submitting:
 WinPerfWidget is an open-source (MIT), 100% local Windows 11 taskbar performance monitor and historical telemetry studio written in pure native Rust.
 
 Why runFullTrust is required:
-1. WinPerfWidget is a native Win32/Direct2D/OpenGL desktop application packaged via Windows Desktop Bridge, which requires runFullTrust.
+1. WinPerfWidget is a native Win32/Direct2D/Direct3D desktop application packaged via Windows Desktop Bridge, which requires runFullTrust.
 2. It uses standard documented user-mode Windows APIs (PDH, GlobalMemoryStatusEx, GetPerformanceInfo, GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GetIfTable2, GetSystemPowerStatus, and optional nvml.dll) plus read-only local shared-memory bridges (HWiNFO64 / AIDA64) if the user enables them.
 3. No kernel drivers, no global input hooks, no privilege elevation (runs asInvoker), no ads, and zero outbound network requests.
 4. On first launch, the full Performance & History Studio window opens automatically alongside the taskbar pill. StartupTask (WinPerfWidgetStartup) is disabled by default (Enabled="false") so the user explicitly opts in via Windows Startup Apps.

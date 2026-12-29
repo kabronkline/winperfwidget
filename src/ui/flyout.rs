@@ -3,6 +3,7 @@ use crate::format::{format_bytes, format_net_rate, format_rate_bytes, format_tem
 use crate::ipc::{ClientMsg, PipeClient, ServerMsg};
 use crate::model::{HardwareInventory, HistoryPoint, HistoryRange, TelemetrySample};
 use crate::ui::charts::draw_sparkline;
+use crate::ui::gpu_extras::GpuExtras;
 use crate::ui::theme::{apply_theme, card_frame, load_windows_fonts, with_alpha, ResolvedPalette};
 use egui::{RichText, Sense, Vec2};
 use std::collections::VecDeque;
@@ -23,12 +24,11 @@ pub struct FlyoutApp {
     smoke_exit_at: Option<Instant>,
     req_seq: u64,
     last_hist_poll: Instant,
-    nvml: Option<crate::telemetry::nvml::NvmlReader>,
+    gpu_extras: GpuExtras,
 }
 
 impl FlyoutApp {
-    pub fn new(client: PipeClient, smoke_secs: Option<u64>) -> Self {
-        let nvml = crate::telemetry::nvml::NvmlReader::try_new();
+    pub fn new(client: PipeClient, gpu_extras: GpuExtras, smoke_secs: Option<u64>) -> Self {
         Self {
             client,
             inventory: HardwareInventory::default(),
@@ -44,7 +44,7 @@ impl FlyoutApp {
             smoke_exit_at: smoke_secs.map(|s| Instant::now() + Duration::from_secs(s)),
             req_seq: 1,
             last_hist_poll: Instant::now() - Duration::from_secs(5),
-            nvml,
+            gpu_extras,
         }
     }
 
@@ -61,19 +61,17 @@ impl FlyoutApp {
                     latest,
                     ..
                 } => {
-                    let mut inv = *inventory;
-                    crate::ui::enrich_inventory_with_nvml(self.nvml.as_ref(), &mut inv);
-                    self.inventory = inv;
+                    self.inventory = *inventory;
                     self.config = *config;
                     if let Some(mut s) = latest {
-                        crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
+                        self.gpu_extras.add_limits(&mut self.inventory.gpus, &mut s);
                         self.history.push_back(HistoryPoint::from_sample(&s));
                         self.latest = Some(*s);
                     }
                     self.request_history();
                 }
                 ServerMsg::Sample(mut s) => {
-                    crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
+                    self.gpu_extras.add_limits(&mut self.inventory.gpus, &mut s);
                     if self.range == HistoryRange::M1 {
                         self.history.push_back(HistoryPoint::from_sample(&s));
                         while self.history.len() > 60 {
@@ -119,8 +117,8 @@ impl FlyoutApp {
     }
 }
 
-impl eframe::App for FlyoutApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl crate::ui::window::Page for FlyoutApp {
+    fn update(&mut self, ctx: &egui::Context) {
         self.drain_ipc(ctx);
 
         if let Some(exit_at) = self.smoke_exit_at {

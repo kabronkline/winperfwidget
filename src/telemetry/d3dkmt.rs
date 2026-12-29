@@ -60,6 +60,20 @@ struct D3dkmtAdapterPerfData {
 
 #[repr(C)]
 #[derive(Default)]
+struct D3dkmtNodePerfData {
+    node_ordinal: u32,
+    physical_adapter_index: u32,
+    frequency: u64,
+    max_frequency: u64,
+    max_frequency_oc: u64,
+    voltage: u32,
+    voltage_max: u32,
+    voltage_max_oc: u32,
+    max_transition_latency: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct D3dkmtAdapterPerfDataCaps {
     physical_adapter_index: u32,
     max_memory_bandwidth: u64,
@@ -80,6 +94,7 @@ extern "system" {
 const KMTQAITYPE_ADAPTERREGISTRYINFO: u32 = 8;
 const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
 const KMTQAITYPE_NODEMETADATA: u32 = 25;
+const KMTQAITYPE_NODEPERFDATA: u32 = 61;
 const KMTQAITYPE_ADAPTERPERFDATA: u32 = 62;
 const KMTQAITYPE_ADAPTERPERFDATA_CAPS: u32 = 63;
 
@@ -451,6 +466,24 @@ impl D3dkmtCollector {
                 (None, None, None, None, None)
             };
 
+            // Only a window shows the core clock.
+            let mut node = D3dkmtNodePerfData {
+                node_ordinal: a.nodes.iter().find(|n| n.bucket == EngineBucket::D3d).map_or(0, |n| n.ordinal),
+                ..Default::default()
+            };
+            if live {
+                let mut query = D3dkmtQueryAdapterInfo {
+                    h_adapter: a.h_adapter,
+                    query_type: KMTQAITYPE_NODEPERFDATA,
+                    private_driver_data: &mut node as *mut _ as *mut c_void,
+                    private_driver_data_size: std::mem::size_of::<D3dkmtNodePerfData>() as u32,
+                };
+                if unsafe { D3DKMTQueryAdapterInfo(&mut query) } != 0 {
+                    node = D3dkmtNodePerfData::default();
+                }
+            }
+            let mhz = |hz: u64| (hz > 0).then_some((hz / 1_000_000) as u32);
+
             // 2. VRAM usage across dedicated / shared segments
             let mut vram_used = 0u64;
             let mut vram_total = a.info.vram_total_bytes;
@@ -464,15 +497,16 @@ impl D3dkmtCollector {
                 write_u32_le(&mut *a.qs_buf, D3DKMT_QS_TAIL_OFFSET, seg.id);
                 if unsafe { D3DKMTQueryStatistics(a.qs_buf.as_mut_ptr()) == 0 } {
                     let commit_limit = read_u64_le(&*a.qs_buf, 24);
-                    let bytes_committed = read_u64_le(&*a.qs_buf, 32);
-                    if bytes_committed < (256u64 << 40) {
+                    // The value that Task Manager shows. What is committed can be much less.
+                    let bytes_resident = read_u64_le(&*a.qs_buf, 40);
+                    if bytes_resident < (256u64 << 40) {
                         if seg.is_dedicated {
-                            vram_used = vram_used.saturating_add(bytes_committed);
+                            vram_used = vram_used.saturating_add(bytes_resident);
                             if commit_limit < (256u64 << 40) {
                                 ded_total_acc = ded_total_acc.saturating_add(commit_limit);
                             }
                         } else {
-                            shared_used = shared_used.saturating_add(bytes_committed);
+                            shared_used = shared_used.saturating_add(bytes_resident);
                         }
                     }
                 }
@@ -556,10 +590,11 @@ impl D3dkmtCollector {
                 temp_slowdown_c: a.temp_warn_c.or(a.temp_max_c),
                 temp_shutdown_c: a.temp_max_c,
                 power_w: None,
+                power_pct: (pd.power > 0).then_some(pd.power as f32 / 10.0),
                 power_limit_w: None,
-                core_clock_mhz: None,
+                core_clock_mhz: mhz(node.frequency),
                 mem_clock_mhz,
-                max_core_clock_mhz: None,
+                max_core_clock_mhz: mhz(node.max_frequency),
                 max_mem_clock_mhz,
                 fan_pct,
                 fan_rpm,
@@ -568,6 +603,7 @@ impl D3dkmtCollector {
                 decoder_pct: Some(engines.video_decode_pct),
                 pcie_tx_kbps: None,
                 pcie_rx_kbps: None,
+                pcie_pct: None,
                 pcie_gen_cur: None,
                 pcie_gen_max: None,
                 pcie_width_cur: None,

@@ -71,6 +71,16 @@ pub struct NvmlDeviceInfo {
     pub vram_total_bytes: u64,
 }
 
+/// What does not change while a window is open.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct NvmlLimits {
+    pub driver_version: String,
+    pub power_default_w: Option<f32>,
+    pub power_limit_w: Option<f32>,
+    pub temp_slowdown_c: Option<f32>,
+    pub temp_shutdown_c: Option<f32>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NvmlSample {
     pub index: u32,
@@ -112,6 +122,7 @@ pub struct NvmlReader {
     get_temp: Option<FnNvmlDeviceGetTemperature>,
     get_power: Option<FnNvmlDeviceGetPowerUsage>,
     get_power_limit: Option<FnNvmlDeviceGetPowerManagementLimit>,
+    get_power_default: Option<FnNvmlDeviceGetPowerManagementLimit>,
     get_clock: Option<FnNvmlDeviceGetClockInfo>,
     get_fan: Option<FnNvmlDeviceGetFanSpeed>,
     get_enc: Option<FnNvmlDeviceGetEncDecUtil>,
@@ -247,6 +258,7 @@ impl NvmlReader {
                 get_temp: get_proc(module, "nvmlDeviceGetTemperature"),
                 get_power: get_proc(module, "nvmlDeviceGetPowerUsage"),
                 get_power_limit: get_proc(module, "nvmlDeviceGetPowerManagementLimit"),
+                get_power_default: get_proc(module, "nvmlDeviceGetPowerManagementDefaultLimit"),
                 get_clock: get_proc(module, "nvmlDeviceGetClockInfo"),
                 get_fan: get_proc(module, "nvmlDeviceGetFanSpeed"),
                 get_enc: get_proc(module, "nvmlDeviceGetEncoderUtilization"),
@@ -269,6 +281,25 @@ impl NvmlReader {
 
     pub fn device_infos(&self) -> &[NvmlDeviceInfo] {
         &self.infos
+    }
+
+    pub fn limits(&self) -> Vec<NvmlLimits> {
+        let watts = |get: Option<FnNvmlDeviceGetPowerManagementLimit>, device| {
+            let mut mw: c_uint = 0;
+            get.filter(|f| unsafe { f(device, &mut mw) } == NVML_SUCCESS).map(|_| mw as f32 / 1000.0)
+        };
+        let threshold = |kind, device| {
+            let mut c: c_uint = 0;
+            self.get_temp_threshold.filter(|f| unsafe { f(device, kind, &mut c) } == NVML_SUCCESS).map(|_| c as f32)
+        };
+        let limits = self.devices.iter().zip(&self.infos).map(|(&device, info)| NvmlLimits {
+            driver_version: info.driver_version.clone(),
+            power_default_w: watts(self.get_power_default, device),
+            power_limit_w: watts(self.get_power_limit, device),
+            temp_slowdown_c: threshold(NVML_TEMP_THRESHOLD_SLOWDOWN, device),
+            temp_shutdown_c: threshold(NVML_TEMP_THRESHOLD_SHUTDOWN, device),
+        });
+        limits.collect()
     }
 
     pub fn sample_all(&self) -> Vec<NvmlSample> {

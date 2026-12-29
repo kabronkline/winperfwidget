@@ -36,8 +36,8 @@ Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance vie
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/sensors-firmware.png" alt="Sensors and Firmware view showing per-core RAPL watts, NVML GPU thermals/fan RPM/PCIe link, and SMBIOS/UEFI/ACPI inventory" />
-      <p align="center"><sub><strong>Sensors &amp; Firmware</strong> — Zero-admin RAPL package &amp; per-core watts, live NVML GPU thermals/fan RPM/PCIe link, UEFI Secure Boot, POST time, TPM 2.0, and ACPI tables.</sub></p>
+      <img src="docs/screenshots/sensors-firmware.png" alt="Sensors and Firmware view showing per-core RAPL watts, GPU thermals/fan RPM/PCIe link, and SMBIOS/UEFI/ACPI inventory" />
+      <p align="center"><sub><strong>Sensors &amp; Firmware</strong> — Zero-admin RAPL package &amp; per-core watts, live GPU thermals/fan RPM/PCIe link, UEFI Secure Boot, POST time, TPM 2.0, and ACPI tables.</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/screenshots/history-compare.png" alt="History and Compare view showing multi-metric overlay chart with spike detection and CSV/JSON export" />
@@ -69,7 +69,7 @@ Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance vie
 | **Frees 100% of UI Memory on Close** | Yes *(ephemeral UI processes)* | N/A | No |
 | **Persistent 7-Day History** | Yes *(3-tier JSONL + CSV/JSON)* | No *(60s only)* | Rarely |
 | **Spike Detection + Process Attribution** | Yes | No | Rarely |
-| **RAPL Power, NVML, SMBIOS & UEFI** | Yes *(zero-admin)* | Partial | Rarely |
+| **RAPL Power, NVIDIA, SMBIOS & UEFI** | Yes *(zero-admin)* | Partial | Rarely |
 | **Windows 11 Theme & Accent Sync** | Yes *(Shell + Apps independently)* | Yes | Partial |
 | **Kernel Drivers Required** | **None** *(read-only bridges optional)* | None | Varies |
 | **Open Source License** | **MIT** | Proprietary | Varies |
@@ -115,7 +115,7 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 - **Memory** — Interactive composition bar, Commit/Cached/Hardware Reserved breakdown, and SMBIOS Type 17 DIMM details (type, speed, voltage, part number, populated slots).
 - **Disks** — Active %, Read/Write MB/s, IOPS, average response latency, queue depth, and automatic NVMe/SSD volume-to-drive-letter mapping.
 - **Network** — Dual Receive/Send throughput (`bps` or `B/s`), packets/s, errors, link speed, and IPv4/IPv6/MAC details.
-- **GPU** — Switchable 2×2 engines (`3D`, `Copy`, `Video Decode`, `Video Encode`, `Compute`, `Mem Ctrl`, `Temp`, `Power`, `Fan`), VRAM, power/thermal overlays, plus live **NVML Fan RPM**, **PCIe Gen/Width**, **max boost clocks**, **slowdown/shutdown thermal limits**, **P-State**, and **throttle reasons**. For each monitor: connection (such as HDMI 2.1 or DisplayPort), resolution, refresh rate, color format, and the data rate of the picture.
+- **GPU** — Switchable 2×2 engines (`3D`, `Copy`, `Video Decode`, `Video Encode`, `Compute`, `Mem Ctrl`, `Temp`, `Power`, `Fan`), VRAM, power/thermal overlays, plus live **fan RPM**, **PCIe Gen/Width/load**, **max boost clocks**, **slowdown/shutdown thermal limits**, **P-State**, and **throttle reasons**. For each monitor: connection (such as HDMI 2.1 or DisplayPort), resolution, refresh rate, color format, and the data rate of the picture.
 - **Sensors & Firmware** — Built-in zero-admin silicon sensors, laptop battery status, and full **UEFI / BIOS / SMBIOS / Secure Boot / POST time / TPM 2.0 / ACPI table** inventory. The TPM's status and its recorded uses in the last 30 days (when, what, and which program), without administrator rights.
 - **History & Compare** — 3-tier persistent storage (`1s` raw for 1h, `10s` min/avg/max for 24h, `60s` min/avg/max for 7d), normalized or absolute multi-metric overlays, brush drag-to-zoom, threshold spike detection with top-process attribution, and CSV/JSON export.
 - **Processes** — Live searchable and sortable top processes monitor.
@@ -180,8 +180,8 @@ flowchart LR
     end
 
     subgraph Ephemeral["winperfwidget-ui.exe (freed 100% on close)"]
-        flyout["Flyout (--ui flyout) + lazy nvml.dll"]
-        studio["Studio (--ui dashboard) + lazy nvml.dll"]
+        flyout["Flyout (--ui flyout), Direct3D 11"]
+        studio["Studio (--ui dashboard), Direct3D 11"]
     end
 
     subgraph Board["winperfwidget-widget.exe (started by Windows)"]
@@ -198,7 +198,7 @@ flowchart LR
     Collectors -. "without the daemon" .-> widget
 ```
 
-Using inbox **Perflib V2** (`advapi32.dll`), **`IOCTL_DISK_PERFORMANCE`**, **`D3DKMT`** (`gdi32.dll`), inline x86_64 **`cpuid`**, branchless **128-bit SSE2** pill compositing, linker **`/HEAP:65536,4096` + `/STACK:131072,4096`**, and **zero `nvml.dll`/`pdh.dll`/`d2d1.dll`/`dwrite.dll`/`D3D10Warp.dll`/`dxgi.dll`/`opengl32.dll`** in the background daemon cuts Private Bytes by **91.5%** (`31.09 MB → 2.63 MB`). Opening the Flyout or Studio lazily loads full `nvml.dll` inside `winperfwidget-ui.exe` for exact Watts, clocks, PCIe link width, and throttle reasons — and releases 100% of that memory the instant the window closes.
+Using inbox **Perflib V2** (`advapi32.dll`), **`IOCTL_DISK_PERFORMANCE`**, **`D3DKMT`** (`gdi32.dll`), inline x86_64 **`cpuid`**, branchless **128-bit SSE2** pill compositing, linker **`/HEAP:65536,4096` + `/STACK:131072,4096`**, and **zero `nvml.dll`/`pdh.dll`/`d2d1.dll`/`dwrite.dll`/`D3D10Warp.dll`/`dxgi.dll`/`opengl32.dll`** in the background daemon cuts Private Bytes by **91.5%** (`31.09 MB → 2.63 MB`). The Flyout and Studio draw with **Direct3D 11** instead of OpenGL. NVIDIA's `nvml.dll` takes 19 MB that a process never gets back, so a helper process asks it once for the power and temperature limits and ends after less than 0.1 s. Everything else about the graphics card comes from Windows, or on the two pages that show it from NVIDIA's small `nvapi64.dll` (~2.5 MB). The window is its own process because closing it then frees 100% of its memory; in one process with the pill, about 8 MB would stay behind.
 
 ---
 
@@ -215,7 +215,7 @@ Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 60
 | **Resident Threads / OS Handles** | 13 / 331 | **6 / 180** | **−54% / −46%** |
 | **Daemon PE Imports** | 22 DLLs | **11 DLLs** | **−50%** |
 | **Idle Daemon CPU** *(system-wide)* | ~0.04% | **~0.01%** | **−75%** |
-| **On-Demand UI (`winperfwidget-ui.exe`)** | ~83–87 MB | **~83–87 MB** | *0 MB when closed* |
+| **On-Demand UI (`winperfwidget-ui.exe`, Private WS)** | ~68–76 MB *(v1.2.0)* | **~17–22 MB** *(after v1.2.0)* | **−75%**, *0 MB when closed* |
 
 ---
 
@@ -286,7 +286,7 @@ For Microsoft Partner Center submission notes (`runFullTrust` justification) and
 ├── scripts/                # Icon generator, MSIX packager, PE import verifier & CI script
 ├── src/
 │   ├── telemetry/          # Zero-PDH/Zero-WMI collectors (Perflib V2/RAPL, D3DKMT, IOCTL disk, cpuid/SMBIOS/UEFI, NVML)
-│   ├── ui/                 # Ephemeral egui/glow Flyout, Studio dashboard, charts & 9 views (winperfwidget-ui.exe)
+│   ├── ui/                 # Ephemeral egui/Direct3D 11 Flyout, Studio dashboard, charts & 9 views (winperfwidget-ui.exe)
 │   ├── widget/             # Widgets board provider: engine, Adaptive Card & WinRT bindings (winperfwidget-widget.exe)
 │   └── win32/              # Daemon loop, SDF+SSE2 ARGB taskbar pill, tray & DWM helpers
 ├── build.rs                # Embedded Windows icon, version metadata & PerMonitorV2 manifest

@@ -25,6 +25,9 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == ui::gpu_extras::LIMITS_ARG) {
+        return ui::gpu_extras::print_limits();
+    }
     let smoke_secs: Option<u64> = args
         .iter()
         .position(|a| a == "--smoke-secs")

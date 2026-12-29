@@ -2,6 +2,14 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [Unreleased]
+### Changed
+- **Dashboard and flyout use a quarter of the memory:** about 17 to 22 MB instead of 68 to 76 MB (Task Manager's "Memory" column, with an NVIDIA RTX 5080). They draw with Direct3D 11 instead of OpenGL, and no longer load NVIDIA's large library NVML, which also held up the window for about 60 ms with every reading.
+- **Graphics card values from other sources:** clocks, power and the PCIe link come from Windows, so they no longer need an NVIDIA card. Without one, the power is a percentage. The GPU page shows the load of the PCIe link in percent instead of KB/s, and the throttle reasons have new names.
+
+### Fixed
+- **Graphics memory too low in the history:** it now records the same value as Task Manager. Before, more than 1 GB could be missing. The history up to now keeps its old values.
+
 ## [1.2.0] — 2026-12-29
 ### Added
 - **Help with adding the widget:** the Microsoft Store version says once in the dashboard how to add the widget to the Widgets board, with a button that opens the board. The tip goes away by itself when the widget is there. The steps stay under Customize → About & Privacy.

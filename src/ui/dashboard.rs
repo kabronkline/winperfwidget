@@ -7,6 +7,7 @@ use crate::model::{
 };
 use crate::ui::charts::draw_sparkline;
 use crate::ui::display_link::{read_display_links, DisplayLink};
+use crate::ui::gpu_extras::GpuExtras;
 use crate::ui::theme::{apply_theme, load_windows_fonts, with_alpha, ResolvedPalette};
 use crate::ui::time_bar::draw_time_bar;
 use crate::ui::tpm::{read_tpm, TpmReport};
@@ -104,11 +105,11 @@ pub struct DashboardApp {
     req_seq: u64,
     last_query_at: Instant,
     smoke_exit_at: Option<Instant>,
-    nvml: Option<crate::telemetry::nvml::NvmlReader>,
+    gpu_extras: GpuExtras,
 }
 
 impl DashboardApp {
-    pub fn new(client: PipeClient, initial_tab: Option<String>, smoke_secs: Option<u64>) -> Self {
+    pub fn new(client: PipeClient, gpu_extras: GpuExtras, initial_tab: Option<String>, smoke_secs: Option<u64>) -> Self {
         let (active_tab, customize_tab) = if initial_tab.as_deref() == Some("about") {
             (ActiveTab::Customize, 6)
         } else {
@@ -120,7 +121,6 @@ impl DashboardApp {
                 0,
             )
         };
-        let nvml = crate::telemetry::nvml::NvmlReader::try_new();
         Self {
             client,
             inventory: HardwareInventory::default(),
@@ -162,7 +162,15 @@ impl DashboardApp {
             req_seq: 1,
             last_query_at: Instant::now() - Duration::from_secs(10),
             smoke_exit_at: smoke_secs.map(|s| Instant::now() + Duration::from_secs(s)),
-            nvml,
+            gpu_extras,
+        }
+    }
+
+    /// Adds the values of the graphics card that the background process does not send.
+    fn complete(&mut self, sample: &mut TelemetrySample) {
+        self.gpu_extras.add_limits(&mut self.inventory.gpus, sample);
+        if matches!(self.active_tab, ActiveTab::Gpu(_) | ActiveTab::Sensors) {
+            self.gpu_extras.add_details(&self.inventory.gpus, sample);
         }
     }
 
@@ -230,9 +238,7 @@ impl DashboardApp {
                     paused,
                     ..
                 } => {
-                    let mut inv = *inventory;
-                    crate::ui::enrich_inventory_with_nvml(self.nvml.as_ref(), &mut inv);
-                    self.inventory = inv;
+                    self.inventory = *inventory;
                     self.has_board_widget = self.inventory.os.build.parse::<u32>().is_ok_and(|b| b >= 22000)
                         && crate::telemetry::system_state::is_msix_packaged();
                     self.cpu_view_mode = config.charts.cpu_default_view;
@@ -251,14 +257,14 @@ impl DashboardApp {
                     self.recent_spikes = recent_spikes;
                     self.paused = paused;
                     if let Some(mut s) = latest {
-                        crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
+                        self.complete(&mut s);
                         self.live_history.push_back(HistoryPoint::from_sample(&s));
                         self.latest = Some(*s);
                     }
                     self.request_history();
                 }
                 ServerMsg::Sample(mut s) => {
-                    crate::ui::enrich_sample_with_nvml(self.nvml.as_ref(), &mut s);
+                    self.complete(&mut s);
                     let pt = HistoryPoint::from_sample(&s);
                     self.live_history.push_back(pt.clone());
                     while self.live_history.len() > 60 {
@@ -316,8 +322,8 @@ impl DashboardApp {
     }
 }
 
-impl eframe::App for DashboardApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl crate::ui::window::Page for DashboardApp {
+    fn update(&mut self, ctx: &egui::Context) {
         self.drain_ipc(ctx);
 
         // Keyboard shortcuts (ignored while typing inside text inputs)
@@ -606,6 +612,10 @@ impl eframe::App for DashboardApp {
                 let is_new = self.shown_tab.as_ref() != Some(&self.active_tab);
                 if is_new || ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
                     self.shown_tab = Some(self.active_tab.clone());
+                    if let Some(mut latest) = self.latest.take() {
+                        self.complete(&mut latest);
+                        self.latest = Some(latest);
+                    }
                     match self.active_tab {
                         ActiveTab::Gpu(_) => self.display_links.load(ctx, read_display_links),
                         ActiveTab::Sensors => self.tpm.load(ctx, read_tpm),

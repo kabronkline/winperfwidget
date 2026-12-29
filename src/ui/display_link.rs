@@ -2,12 +2,12 @@
 //! what the link can carry. Windows tells the signal, the monitor's EDID tells the limits of an HDMI input,
 //! and NVIDIA's driver tells the speed of a DisplayPort link.
 
+use super::nvapi::function;
 use crate::telemetry::inventory::reg_read_binary;
 use std::ffi::c_void;
-use windows::core::{s, w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 pub struct DisplayLink {
@@ -271,18 +271,13 @@ fn dp_lane_gbps(rate: u32) -> Option<f64> {
 
 /// Asks NVIDIA's driver. Other makers have no such function, or their own one.
 fn nvidia_dp_info(display: &str) -> Option<DpInfo> {
-    type Query = unsafe extern "C" fn(u32) -> *const c_void;
     unsafe {
-        let module = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let query: Query = std::mem::transmute(GetProcAddress(module, s!("nvapi_QueryInterface"))?);
-        let function = |id: u32| Some(query(id)).filter(|f| !f.is_null());
-        let initialize: unsafe extern "C" fn() -> i32 = std::mem::transmute(function(0x0150_E828)?);
         let display_id: unsafe extern "C" fn(*const u8, *mut u32) -> i32 = std::mem::transmute(function(0xAE45_7190)?);
         let dp_info: unsafe extern "C" fn(*const c_void, u32, *mut DpInfo) -> i32 = std::mem::transmute(function(0xC64F_F367)?);
 
         let name = format!("{display}\0");
         let mut id = 0;
-        if initialize() != 0 || display_id(name.as_ptr(), &mut id) != 0 {
+        if display_id(name.as_ptr(), &mut id) != 0 {
             return None;
         }
         let mut info = DpInfo { version: std::mem::size_of::<DpInfo>() as u32 | 1 << 16, ..Default::default() };

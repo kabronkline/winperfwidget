@@ -154,7 +154,7 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
             card_frame(palette).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("GPU Thermals, Cooling & PCIe").size(14.0).strong().color(palette.gpu));
-                    ui.label(RichText::new("·  NVML Live").size(11.0).color(palette.text_secondary));
+                    ui.label(RichText::new("·  Live").size(11.0).color(palette.text_secondary));
                 });
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -192,7 +192,7 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
                         "Power / Limit",
                         &match (g.power_w, g.power_limit_w) {
                             (Some(w), Some(l)) => format!("{:.1} / {:.0} W", w, l),
-                            _ => "—".into(),
+                            _ => g.power_pct.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into()),
                         },
                     );
                     ui.add_space(22.0);
