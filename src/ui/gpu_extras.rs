@@ -29,6 +29,7 @@ fn ask_for_limits() -> Vec<NvmlLimits> {
         .unwrap_or_default()
 }
 
+#[derive(Default)]
 pub struct GpuExtras {
     limits: Loaded<Vec<NvmlLimits>>,
     /// The graphics cards that Windows knows, with their names.

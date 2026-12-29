@@ -146,9 +146,30 @@ mod tests {
         assert!(shell.is_dark);
         assert_eq!(shell.accent, Color32::from_rgb(97, 143, 176));
     }
+
+    #[test]
+    fn test_fonts_have_every_symbol_of_the_ui() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let mut symbols = std::collections::BTreeSet::new();
+        for dir in [ui.clone(), ui.join("views")] {
+            for file in fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|f| f.is_file()) {
+                symbols.extend(fs::read_to_string(file).unwrap().chars().filter(|c| !c.is_ascii()));
+            }
+        }
+        assert!(symbols.contains(&'▦'));
+        for choice in [FontChoice::SegoeUI, FontChoice::Consolas] {
+            let fonts = egui::epaint::Fonts::new(1.0, 2048, windows_fonts(choice));
+            let missing: Vec<_> = symbols.iter().filter(|c| !fonts.has_glyph(&egui::FontId::proportional(14.0), **c)).collect();
+            assert!(missing.is_empty(), "{choice:?} lacks {missing:?}");
+        }
+    }
 }
 
 pub fn load_windows_fonts(ctx: &egui::Context, choice: FontChoice) {
+    ctx.set_fonts(windows_fonts(choice));
+}
+
+fn windows_fonts(choice: FontChoice) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
     let candidates: &[&str] = match choice {
@@ -192,7 +213,19 @@ pub fn load_windows_fonts(ctx: &egui::Context, choice: FontChoice) {
             .insert(0, "win_mono".to_owned());
     }
 
-    ctx.set_fonts(fonts);
+    // egui's own monospace font is part of the program and has symbols that the others lack, such as
+    // those in the sidebar. They are small there, so this makes them as large as the other symbols.
+    if let Some(mut symbols) = fonts.font_data.get("Hack").cloned() {
+        symbols.tweak.scale = 1.35;
+        fonts.font_data.insert("symbols".to_owned(), symbols);
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("symbols".to_owned());
+    }
+
+    fonts
 }
 
 pub fn apply_theme(ctx: &egui::Context, cfg: &AppConfig, palette: &ResolvedPalette) {

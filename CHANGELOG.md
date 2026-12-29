@@ -9,6 +9,8 @@ All notable changes to **WinPerfWidget** are documented here.
 
 ### Fixed
 - **Graphics memory too low in the history:** it now records the same value as Task Manager. Before, more than 1 GB could be missing. The history up to now keeps its old values.
+- **Overview page wider than the window:** each card shows its lines one below the other instead of side by side, so all cards fit, from the smallest window to a wide one. With a large interface scale in a small window there are two columns instead of three. Long process names are cut and no longer lie over the numbers.
+- **Empty boxes instead of symbols:** the sidebar button and the entries Overview, Sensors & Firmware, and History & Compare show their symbols.
 
 ## [1.2.0] — 2026-12-29
 ### Added

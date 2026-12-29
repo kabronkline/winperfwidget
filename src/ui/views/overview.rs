@@ -3,7 +3,7 @@ use crate::format::{format_bytes, format_net_rate, format_rate_bytes, format_tem
 use crate::ui::charts::draw_sparkline;
 use crate::ui::dashboard::{ActiveTab, DashboardApp};
 use crate::ui::theme::{card_frame, with_alpha, ResolvedPalette};
-use egui::{Align2, Color32, FontId, Pos2, RichText, Sense, Vec2};
+use egui::{Align, Align2, Color32, FontId, Layout, Pos2, RichText, Sense, Vec2};
 
 pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) {
     ui.horizontal(|ui| {
@@ -68,25 +68,27 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
         .cloned()
         .collect();
 
+    // Three columns, or fewer where they would get too narrow, as with a large interface scale.
     let total_w = ui.available_width();
     let gap = 10.0;
-    let col_w = ((total_w - gap * 2.0) / 3.0).max(200.0);
+    let cols = ((total_w + gap) / (200.0 + gap)).clamp(1.0, 3.0) as u8;
+    let col_w = (total_w - gap * (cols - 1) as f32) / cols as f32;
 
-    // Pack cards into 3-column bento rows
+    // Pack cards into bento rows
     let mut idx = 0;
     let mut nav_to: Option<ActiveTab> = None;
     while idx < cards.len() {
         let mut row_cards = Vec::new();
         let mut used_cols = 0u8;
         while idx < cards.len() {
-            let span = cards[idx].span.clamp(1, 3);
-            if !row_cards.is_empty() && used_cols + span > 3 {
+            let span = cards[idx].span.clamp(1, cols);
+            if !row_cards.is_empty() && used_cols + span > cols {
                 break;
             }
             row_cards.push((cards[idx].kind, span));
             used_cols += span;
             idx += 1;
-            if used_cols >= 3 {
+            if used_cols >= cols {
                 break;
             }
         }
@@ -95,10 +97,11 @@ pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette
             ui.spacing_mut().item_spacing.x = gap;
             for (kind, span) in row_cards {
                 let w = col_w * span as f32 + gap * (span as f32 - 1.0);
-                ui.allocate_ui(Vec2::new(w, 152.0), |ui| {
-                    ui.set_min_width(w);
-                    ui.set_max_width(w);
-                    if let Some(t) = draw_bento_card(app, ui, palette, kind, w) {
+                // Without a layout of its own, the card would take over the one of the row and put
+                // its lines side by side.
+                ui.allocate_ui_with_layout(Vec2::new(w, 152.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(w);
+                    if let Some(t) = draw_bento_card(app, ui, palette, kind) {
                         nav_to = Some(t);
                     }
                 });
@@ -117,7 +120,6 @@ fn draw_bento_card(
     ui: &mut egui::Ui,
     palette: &ResolvedPalette,
     kind: OverviewCardKind,
-    w: f32,
 ) -> Option<ActiveTab> {
     let mut nav = None;
     let cpu_vals: Vec<f64> = app.live_history.iter().map(|p| p.cpu_pct as f64).collect();
@@ -126,7 +128,7 @@ fn draw_bento_card(
 
     let resp = card_frame(palette).show(ui, |ui| {
         ui.set_min_height(126.0);
-        ui.set_min_width((w - 26.0).max(120.0));
+        ui.set_width(ui.available_width());
         match kind {
             OverviewCardKind::CpuSummary => {
                 ui.label(RichText::new("CPU").size(12.0).strong().color(palette.cpu));
@@ -165,11 +167,11 @@ fn draw_bento_card(
                     let cols = if n >= 24 { 6 } else { 4 };
                     let rows = (n + cols - 1) / cols;
                     let gap = 4.0;
+                    ui.spacing_mut().item_spacing = Vec2::splat(gap);
                     let cw = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(20.0);
                     let ch = ((92.0 - gap * (rows - 1) as f32) / rows as f32).max(16.0);
                     for r in 0..rows {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
                             for c in 0..cols {
                                 let i = r * cols + c;
                                 if i >= n { continue; }
@@ -186,7 +188,6 @@ fn draw_bento_card(
                                 );
                             }
                         });
-                        ui.add_space(gap);
                     }
                 }
                 nav = Some(ActiveTab::Cpu);
@@ -197,13 +198,18 @@ fn draw_bento_card(
                 if let Some(s) = &app.latest {
                     for d in &app.inventory.disks {
                         let ds = s.disks.iter().find(|x| x.index == d.index);
+                        let rates = format!(
+                            "(R: {} / W: {})",
+                            format_rate_bytes(ds.map(|x| x.read_bps).unwrap_or(0.0)),
+                            format_rate_bytes(ds.map(|x| x.write_bps).unwrap_or(0.0))
+                        );
                         ui.label(
                             RichText::new(format!(
-                                "{}  —  {:.0}%  (R: {} / W: {})",
+                                "{}  —  {:.0}%  {}",
                                 d.display_title(),
                                 ds.map(|x| x.active_pct).unwrap_or(0.0),
-                                format_rate_bytes(ds.map(|x| x.read_bps).unwrap_or(0.0)),
-                                format_rate_bytes(ds.map(|x| x.write_bps).unwrap_or(0.0))
+                                // In a narrow card the line breaks before the rates, not within them.
+                                rates.replace(' ', "\u{a0}")
                             ))
                             .size(11.5),
                         );
@@ -249,10 +255,13 @@ fn draw_bento_card(
                 if let Some(s) = &app.latest {
                     for p in s.top_processes.iter().take(5) {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&p.name).size(11.5));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(format_bytes(p.mem_bytes)).size(11.0).color(palette.text_secondary));
                                 ui.label(RichText::new(format!("{:.1}%", p.cpu_pct)).size(11.5).color(palette.cpu));
+                                // The name comes last, so that it is cut where the numbers begin.
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&p.name).size(11.5)).truncate());
+                                });
                             });
                         });
                     }
@@ -291,5 +300,75 @@ fn draw_bento_card(
         nav
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, FontChoice};
+    use crate::model::{CpuSample, DiskInventory, GpuSample, ProcessSample, SpikeEvent, SpikeSeverity, SystemStateSample, TelemetrySample};
+    use crate::ui::theme::load_windows_fonts;
+    use egui::{Rect, Shape};
+
+    fn texts(shape: &Shape, found: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => found.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, found)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn everything_fits_and_no_texts_overlap() {
+        let mut app = DashboardApp::new(crate::ipc::PipeClient::unconnected(), Default::default(), Some("overview".into()), None);
+        for card in &mut app.config.dashboard.overview_cards {
+            card.enabled = true;
+        }
+        let process = |name: &str| ProcessSample { name: name.into(), cpu_pct: 12.5, mem_bytes: 3 << 30, ..Default::default() };
+        app.latest = Some(TelemetrySample {
+            cpu: CpuSample { cores_pct: vec![100.0; 24], total_pct: 100.0, speed_ghz: 5.25, ..Default::default() },
+            gpus: vec![GpuSample { util_pct: 100.0, temp_c: Some(88.0), power_w: Some(575.0), ..Default::default() }],
+            top_processes: vec![process("short.exe"), process(&"a very long process name ".repeat(20))],
+            ..Default::default()
+        });
+        app.inventory.disks = vec![DiskInventory { drive_letters: vec!["C:".into(), "D:".into()], ..Default::default() }; 2];
+        let spike = SpikeEvent {
+            id: 1,
+            ts: 1_700_000_000,
+            subsystem: "cpu".into(),
+            metric: "cpu".into(),
+            label: "CPU Utilization".into(),
+            value: 97.0,
+            threshold: 85.0,
+            severity: SpikeSeverity::Critical,
+            top_process: String::new(),
+            top_pid: 0,
+        };
+        app.recent_spikes = vec![spike; 4];
+        let palette = ResolvedPalette::from_config(&AppConfig::default(), &SystemStateSample::default(), true);
+
+        // The page in a window of 960, 1320 and 2560 points, and of 960 pixels at the largest scale.
+        for width in [682.0, 1042.0, 2282.0, 490.0] {
+            let ctx = egui::Context::default();
+            load_windows_fonts(&ctx, FontChoice::SegoeUI);
+            let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 3000.0));
+            let input = egui::RawInput { screen_rect: Some(page), ..Default::default() };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    draw(&mut app, ui, &palette);
+                    assert!(ui.min_rect().right() <= width + 0.5, "{} is wider than {width}", ui.min_rect());
+                });
+            });
+            let mut found = Vec::new();
+            output.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            assert!(found.len() > 40, "only {} texts", found.len());
+            for (i, (a, a_rect)) in found.iter().enumerate() {
+                assert!(a_rect.right() <= width, "{a:?} leaves the page at {width}");
+                for (b, b_rect) in &found[i + 1..] {
+                    assert!(!a_rect.shrink(0.5).intersects(b_rect.shrink(0.5)), "{a:?} overlaps {b:?} at {width}");
+                }
+            }
+        }
     }
 }
