@@ -12,7 +12,7 @@ Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance vie
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Language: Pure Rust](https://img.shields.io/badge/Language-Pure%20Rust-orange.svg)](Cargo.toml)
 [![Platform: Windows 11 / 10 x64](https://img.shields.io/badge/Platform-Windows%2011%20%7C%2010%20(x64)-0078D4.svg)](#installation)
-[![Microsoft Store: In Certification](https://img.shields.io/badge/Microsoft%20Store-In%20Certification-00A4EF.svg)](https://apps.microsoft.com/detail/9PGWNKCT78K6)
+[![Microsoft Store: Available](https://img.shields.io/badge/Microsoft%20Store-Available-00A4EF.svg)](https://apps.microsoft.com/detail/9PGWNKCT78K6)
 [![Privacy: Zero Telemetry](https://img.shields.io/badge/Privacy-Zero%20Telemetry-2ea44f.svg)](PRIVACY.md)
 
 [Screenshots](#screenshots) · [Why WinPerfWidget?](#why-winperfwidget) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#measured-resource-footprint) · [Installation](#installation) · [Build](#building-from-source) · [Privacy & Security](#privacy-security--provenance)
