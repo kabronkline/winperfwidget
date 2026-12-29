@@ -2,7 +2,7 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
-## [Unreleased]
+## [1.2.0] — 2026-12-29
 ### Added
 - **Help with adding the widget:** the Microsoft Store version says once in the dashboard how to add the widget to the Widgets board, with a button that opens the board. The tip goes away by itself when the widget is there. The steps stay under Customize → About & Privacy.
 - **Monitor connections on the GPU page:** for each monitor the kind of connection (such as HDMI 2.1 or DisplayPort), resolution, refresh rate, color format, the data rate of the picture, and what an HDMI monitor accepts at most. With an NVIDIA card, DisplayPort links also show their version, lanes and speed.
