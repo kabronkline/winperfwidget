@@ -15,6 +15,7 @@ use crate::telemetry::TelemetryCollector;
 use dwm::enumerate_monitors;
 use pill::PillWindow;
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -22,22 +23,25 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tray::{TrayIcon, WM_TRAY_ICON};
-use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{s, w, HRESULT};
+use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
     DestroyMenu, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    LoadCursorW, PostMessageW,
+    GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
     SetTimer, KillTimer,
     TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_TIMER, WM_LBUTTONDOWN, WNDCLASSEXW,
+    WM_RBUTTONUP, WM_TIMER, WM_LBUTTONDOWN, WNDCLASSEXW, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
@@ -156,6 +160,34 @@ fn widgets_board_is_open() -> bool {
     class[..len] == *unsafe { w!("WindowsDashboard").as_wide() }
 }
 
+/// The app window below the open Widgets board, which was the active one before it as a rule.
+fn window_below_board() -> Option<HWND> {
+    type GetAttribute = unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> HRESULT;
+    const DWMWA_CLOAKED: u32 = 14;
+    unsafe {
+        // Nothing else here needs this library, so it is not kept in memory.
+        let dwm = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let get: Option<GetAttribute> = std::mem::transmute(GetProcAddress(dwm, s!("DwmGetWindowAttribute")));
+        // Apps in the background and on other virtual desktops count as visible, but are cloaked.
+        let is_cloaked = |hwnd| {
+            let mut cloaked = 0u32;
+            get.is_some_and(|get| get(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok()) && cloaked != 0
+        };
+        let is_app = |hwnd| {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            style & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 == 0
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && !is_cloaked(hwnd)
+        };
+        // Windows can be reordered during the walk, so it is bounded.
+        let next = |hwnd: &HWND| GetWindow(*hwnd, GW_HWNDNEXT).ok().filter(|h| !h.is_invalid());
+        let found = std::iter::successors(Some(GetForegroundWindow()), next).take(2000).find(|&hwnd| is_app(hwnd));
+        let _ = FreeLibrary(dwm);
+        found
+    }
+}
+
 /// Text for the tray tooltip: the latest reading, or a placeholder until there is one.
 fn tray_tooltip(latest: Option<&TelemetrySample>, unit: TempUnit) -> String {
     let Some(sample) = latest else {
@@ -254,7 +286,9 @@ impl DaemonState {
     /// Opens the Widgets board, or closes it again like a second click on the Weather button.
     fn toggle_widgets_board(&mut self) {
         if self.board_was_open {
-            let _ = unsafe { SetForegroundWindow(self.pill.hwnd) };
+            // The board closes when it is no longer active. The app below gets the keyboard back.
+            let below = window_below_board().unwrap_or(self.pill.hwnd);
+            let _ = unsafe { SetForegroundWindow(below) };
         } else if let Some(child) = spawn_ui_child("widgets-board", None) {
             // In a process of its own, because opening a link loads several megabytes of libraries.
             let _ = unsafe { AllowSetForegroundWindow(child.id()) };
