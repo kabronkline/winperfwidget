@@ -96,7 +96,8 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 ## Features
 
 ### Windows 11 Widgets Board
-- **Performance** widget next to Weather: live CPU, memory, GPU and network readings with charts of the last minute, in small, medium and large. The large size also lists the busiest processes.
+- **Performance** widget next to Weather: live CPU, memory, GPU and network readings with charts of the last minute, in small, medium and large.
+- Medium and large add details such as clock speed, available memory, VRAM, temperature, network peak and free disk space. The large size also shows disk activity and the busiest processes. Choose the size under **…** on the widget.
 - Click a chart to open that subsystem in the full view.
 - Uses your chart colors, units and alert thresholds, and follows the board's light or dark theme.
 - Takes readings only while the board shows it, and works even when the taskbar monitor is not running.

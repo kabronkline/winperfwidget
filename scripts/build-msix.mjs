@@ -116,7 +116,7 @@ function renderWidgetExtensions() {
                 <ProviderIcons><Icon Path="assets\\Square44x44Logo.png" /></ProviderIcons>
                 <Activation><CreateInstance ClassId="${widgetClassId}" /></Activation>
                 <Definitions>
-                  <Definition Id="SystemPerformance" DisplayName="${appName}" Description="Live CPU, memory, GPU and network charts. The large size also lists the busiest processes." AllowMultiple="false">
+                  <Definition Id="SystemPerformance" DisplayName="${appName}" Description="Live CPU, memory, GPU, network and disk readings with charts. The large size also lists the busiest processes." AllowMultiple="false">
                     <Capabilities>
                       ${sizes}
                     </Capabilities>

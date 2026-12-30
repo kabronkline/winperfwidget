@@ -7,6 +7,7 @@ All notable changes to **WinPerfWidget** are documented here.
 - **A click on the taskbar readings opens the Widgets board**, the panel that the Weather button opens. A second click closes it. Before, it opened a window of the app. That window, now called quick view, stays in the right-click menu and on the tray icon, and Customize → Taskbar sets what a click opens.
 - **Taskbar readings look like the Weather button:** no box around them, and a light highlight under the mouse pointer. Settings with the old default look and click change over once; a chosen opacity or click action stays.
 - **The program is now `winperf.exe`**, because the widget is only one part of it. The window is `winperf-ui.exe` and the widget `winperf-widget.exe`. Settings, history, `winperfwidget://` links and the Store page stay as they are.
+- **More in the widget:** every chart has a second reading, such as processes, available memory, VRAM or the network peak, and the free space of your drives is there too. The large size shows used space as bars, disk reads and writes, and one more process. To change the size, choose **…** on the widget.
 - **Clearer names:** "taskbar pill" is now "readings on the taskbar", and "flyout" is "quick view".
 
 ### Fixed

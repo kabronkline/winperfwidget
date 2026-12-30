@@ -9,7 +9,8 @@ mod winrt;
 
 use crate::config::{app_data_dir, load_config_from, widget_added_path, AppConfig};
 use crate::ipc::{ClientMsg, PipeClient, ServerMsg};
-use crate::model::{HistoryPoint, HistoryRange, TelemetrySample};
+use crate::model::{DiskInventory, HistoryPoint, HistoryRange, TelemetrySample};
+use crate::telemetry::inventory::refresh_free_space;
 use crate::telemetry::TelemetryCollector;
 use card::Point;
 use std::ffi::c_void;
@@ -178,6 +179,7 @@ struct Engine {
     widgets: Vec<Widget>,
     source: Option<Source>,
     config: AppConfig,
+    disks: Vec<DiskInventory>,
     latest: Option<Box<TelemetrySample>>,
     history: Vec<Point>,
     paused: bool,
@@ -235,6 +237,7 @@ impl Engine {
             widgets: Vec::new(),
             source: None,
             config: load_config_from(&app_data_dir()),
+            disks: Vec::new(),
             latest: None,
             history: Vec::new(),
             paused: false,
@@ -335,6 +338,7 @@ impl Engine {
         self.config = load_config_from(&app_data_dir());
         self.paused = false;
         let collector = Box::new(TelemetryCollector::new(self.config.telemetry.always_on_nvml));
+        self.disks.clone_from(&collector.inventory().disks);
         // Rates are the difference between two readings, so the first one has to wait a little.
         self.source = Some(Source::Own { collector, next: Instant::now() + Duration::from_millis(250) });
     }
@@ -368,7 +372,10 @@ impl Engine {
         loop {
             let Some(Source::App { client, has_history }) = &mut self.source else { return };
             match client.try_recv() {
-                Ok(ServerMsg::Init { config, latest, paused, .. }) => {
+                Ok(ServerMsg::Init { inventory, config, latest, paused, .. }) => {
+                    // The background process has read the free space when it started.
+                    self.disks = inventory.disks;
+                    refresh_free_space(&mut self.disks);
                     self.config = *config;
                     self.latest = latest.or(self.latest.take());
                     self.paused = paused;
@@ -416,7 +423,7 @@ impl Engine {
     }
 
     fn update(&mut self, at: usize) {
-        let data = card::data(&self.config, self.latest.as_deref(), &self.history, self.paused);
+        let data = card::data(&self.config, &self.disks, self.latest.as_deref(), &self.history, self.paused);
         let widget = &mut self.widgets[at];
         let template = (!widget.has_template).then_some(card::TEMPLATE);
         if self.manager.is_none() {

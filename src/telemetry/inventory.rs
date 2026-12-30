@@ -662,6 +662,22 @@ fn query_physical_drive(index: u32) -> Option<DiskInventory> {
     }
 }
 
+/// Size and free bytes of a volume. `root` is its path, such as `C:\`, with a zero at the end.
+fn volume_space(root: &[u16]) -> (u64, u64) {
+    let (mut total, mut free) = (0, 0);
+    unsafe {
+        let _ = GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), Some(&mut free));
+    }
+    (total, free)
+}
+
+/// Reads the free space again, which changes while the rest of the inventory stays the same.
+pub fn refresh_free_space(disks: &mut [DiskInventory]) {
+    for volume in disks.iter_mut().flat_map(|d| &mut d.volumes) {
+        (volume.total_bytes, volume.free_bytes) = volume_space(&wide(&format!(r"{}\", volume.letter)));
+    }
+}
+
 fn collect_disks() -> Vec<DiskInventory> {
     let mut disks: BTreeMap<u32, DiskInventory> = BTreeMap::new();
     let mut unmapped_volumes: Vec<VolumeInfo> = Vec::new();
@@ -687,15 +703,7 @@ fn collect_disks() -> Vec<DiskInventory> {
                 continue;
             }
 
-            let mut free_avail = 0u64;
-            let mut total = 0u64;
-            let mut free_total = 0u64;
-            let _ = GetDiskFreeSpaceExW(
-                PCWSTR(wroot.as_ptr()),
-                Some(&mut free_avail),
-                Some(&mut total),
-                Some(&mut free_total),
-            );
+            let (total, free_total) = volume_space(&wroot);
 
             let mut label_buf = [0u16; 128];
             let _ = GetVolumeInformationW(
@@ -1035,4 +1043,20 @@ unsafe fn pwstr_to_string(p: PWSTR) -> String {
         }
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_refresh_free_space() {
+        let volume = |l: &str| VolumeInfo { letter: l.into(), free_bytes: 1, ..Default::default() };
+        let system = std::env::var("SystemDrive").unwrap();
+        let mut disks = [DiskInventory { volumes: vec![volume(&system), volume("?:")], ..Default::default() }];
+        refresh_free_space(&mut disks);
+        let [known, missing] = &disks[0].volumes[..] else { panic!() };
+        assert!(known.total_bytes > known.free_bytes && known.free_bytes > 1, "{known:?}");
+        assert_eq!((missing.total_bytes, missing.free_bytes), (0, 0));
+    }
 }
