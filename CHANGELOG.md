@@ -2,7 +2,7 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
-## [Unreleased]
+## [1.3.0] — 2026-12-30
 ### Changed
 - **A click on the taskbar readings opens the Widgets board**, the panel that the Weather button opens. A second click closes it. Before, it opened a window of the app. That window, now called quick view, stays in the right-click menu and on the tray icon, and Customize → Taskbar sets what a click opens.
 - **Taskbar readings look like the Weather button:** no box around them, and a light highlight under the mouse pointer. Settings with the old default look and click change over once; a chosen opacity or click action stays.
