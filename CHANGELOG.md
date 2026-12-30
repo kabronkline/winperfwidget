@@ -2,7 +2,7 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
-## [Unreleased]
+## [1.2.2] — 2026-12-29
 ### Fixed
 - **Busy cursor over the taskbar pill:** the mouse pointer stays an arrow. Before, it turned into the spinning circle for as long as it was over the pill.
 
