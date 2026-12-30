@@ -25,13 +25,13 @@ Configure these values on your reserved **WinPerfWidget** product in [Microsoft 
 
 ```powershell
 # 1. Build static-CRT release binaries (tiny daemon + widget provider + ephemeral UI)
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
-cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperf --bin winperf-widget
+cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperf-ui
 
 # 2. Verify zero forbidden MSVC runtime DLL imports on all three binaries
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-widget.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf-widget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf-ui.exe
 
 # 3. Package unsigned MSIX & Partner Center .msixupload bundle
 node scripts/build-msix.mjs --skip-build
@@ -85,7 +85,7 @@ Why runFullTrust is required:
 2. It uses standard documented user-mode Windows APIs (PDH, GlobalMemoryStatusEx, GetPerformanceInfo, GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GetIfTable2, GetSystemPowerStatus, and optional nvml.dll) plus read-only local shared-memory bridges (HWiNFO64 / AIDA64) if the user enables them.
 3. No kernel drivers, no global input hooks, no privilege elevation (runs asInvoker), no ads, and zero outbound network requests.
 4. On first launch, the full Performance & History Studio window opens automatically alongside the taskbar pill. StartupTask (WinPerfWidgetStartup) is disabled by default (Enabled="false") so the user explicitly opts in via Windows Startup Apps.
-5. The package has a widget for the Windows 11 Widgets board. Its provider (winperfwidget-widget.exe) is an out-of-process COM server that Windows starts for the board. It takes readings only while the board shows the widget, and ends a minute later.
+5. The package has a widget for the Windows 11 Widgets board. Its provider (winperf-widget.exe) is an out-of-process COM server that Windows starts for the board. It takes readings only while the board shows the widget, and ends a minute later.
 
 How reviewers can test the app:
 1. Launch the app, which the Start menu lists as "Performance" — live readings appear on the taskbar and the full Performance & History Studio opens on first launch.

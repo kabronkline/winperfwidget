@@ -149,7 +149,7 @@ impl<T: Send + 'static> Loaded<T> {
 /// Asks the widget's program to look whether the widget is on the Widgets board already.
 fn check_for_board_widget() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe.with_file_name("winperfwidget-widget.exe")).arg("--check").spawn();
+        let _ = std::process::Command::new(exe.with_file_name("winperf-widget.exe")).arg("--check").spawn();
     }
 }
 

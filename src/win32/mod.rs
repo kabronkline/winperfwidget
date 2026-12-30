@@ -144,7 +144,7 @@ fn with_state(f: impl FnOnce(&mut DaemonState)) {
 
 fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
-    let ui_exe = exe.with_file_name("winperfwidget-ui.exe");
+    let ui_exe = exe.with_file_name("winperf-ui.exe");
     let mut cmd = Command::new(ui_exe);
     cmd.arg("--ui").arg(mode);
     if let Some(t) = tab {

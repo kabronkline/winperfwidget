@@ -9,8 +9,8 @@ cd "$REPO_ROOT"
 export CARGO_PROFILE_DEV_DEBUG=0
 
 cargo test
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
-cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperf --bin winperf-widget
+cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperf-ui
 
 RELEASE_DIR="target/x86_64-pc-windows-msvc/release"
 PS_BIN="$(command -v pwsh || command -v powershell.exe || command -v powershell)"
@@ -29,6 +29,6 @@ check_exe() {
   fi
 }
 
-check_exe winperfwidget.exe 3
-check_exe winperfwidget-widget.exe 3
-check_exe winperfwidget-ui.exe 10
+check_exe winperf.exe 3
+check_exe winperf-widget.exe 3
+check_exe winperf-ui.exe 10

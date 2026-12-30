@@ -146,12 +146,12 @@ This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset
 
 | Invocation | Behavior |
 | --- | --- |
-| `winperfwidget.exe` | Starts daemon (and opens Dashboard on first launch); toggles Flyout if already running |
-| `winperfwidget.exe --background` | Starts daemon silently in the taskbar/tray (used by `StartupTask`) |
-| `winperfwidget.exe --ui flyout` | Opens the on-demand Flyout UI process |
-| `winperfwidget.exe --ui dashboard --tab <slug>` | Opens the Performance &amp; History Studio directly to a tab (`overview`, `cpu`, `memory`, `disk-0`, `net-0`, `gpu-0`, `sensors`, `history`, `processes`, `customize`) |
-| `winperfwidget.exe --diag-telemetry [file]` | Prints a live hardware inventory &amp; sample diagnostic report |
-| `winperfwidget.exe --quit` | Cleanly shuts down the running daemon |
+| `winperf.exe` | Starts daemon (and opens Dashboard on first launch); toggles Flyout if already running |
+| `winperf.exe --background` | Starts daemon silently in the taskbar/tray (used by `StartupTask`) |
+| `winperf.exe --ui flyout` | Opens the on-demand Flyout UI process |
+| `winperf.exe --ui dashboard --tab <slug>` | Opens the Performance &amp; History Studio directly to a tab (`overview`, `cpu`, `memory`, `disk-0`, `net-0`, `gpu-0`, `sensors`, `history`, `processes`, `customize`) |
+| `winperf.exe --diag-telemetry [file]` | Prints a live hardware inventory &amp; sample diagnostic report |
+| `winperf.exe --quit` | Cleanly shuts down the running daemon |
 | `winperfwidget://tab/sensors` | Protocol deep link — opens directly to the requested tab |
 
 </details>
@@ -160,7 +160,7 @@ This unlocks motherboard headers (`CPU_FAN`, `PUMP_FAN`, `SYS_FAN`), VRM/chipset
 
 ## Architecture
 
-WinPerfWidget compiles into **three lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperfwidget.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**), an ephemeral **on-demand UI binary** (`winperfwidget-ui.exe`) spawned only while the Flyout or Studio is open, and a **~1.14 MB widget provider** (`winperfwidget-widget.exe`) that Windows starts for the Widgets board and that ends a minute after its widget has left the screen.
+WinPerfWidget compiles into **three lean static-CRT Rust binaries** shipped inside the same MSIX package: an ultra-tiny **~1.22 MB resident daemon** (`winperf.exe`, **~2.0 MB** Task Manager RAM, **11 inbox DLL imports**), an ephemeral **on-demand UI binary** (`winperf-ui.exe`) spawned only while the Flyout or Studio is open, and a **~1.14 MB widget provider** (`winperf-widget.exe`) that Windows starts for the Widgets board and that ends a minute after its widget has left the screen.
 
 ```mermaid
 flowchart LR
@@ -173,19 +173,19 @@ flowchart LR
         shm["Read-Only HWiNFO / AIDA64"]
     end
 
-    subgraph Daemon["winperfwidget.exe (~2.0 MB Private WS)"]
+    subgraph Daemon["winperf.exe (~2.0 MB Private WS)"]
         core["Collector Loop & Spike Detector"]
         hist["Disk-Backed 3-Tier History (1s / 10s / 60s)"]
         pipe["Named Pipe IPC (WinPerfWidget_v1)"]
         pill["SDF + SSE2 DIB Pill & System Tray"]
     end
 
-    subgraph Ephemeral["winperfwidget-ui.exe (freed 100% on close)"]
+    subgraph Ephemeral["winperf-ui.exe (freed 100% on close)"]
         flyout["Flyout (--ui flyout), Direct3D 11"]
         studio["Studio (--ui dashboard), Direct3D 11"]
     end
 
-    subgraph Board["winperfwidget-widget.exe (started by Windows)"]
+    subgraph Board["winperf-widget.exe (started by Windows)"]
         widget["Widgets Board Provider"]
     end
 
@@ -212,11 +212,11 @@ Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 60
 | **Daemon Task Manager "Memory" (Private WS)** | 27.96 MB | **1.99 MB** | **−92.9%** |
 | **Daemon Private Bytes (Commit)** | 31.09 MB | **2.63 MB** | **−91.5%** |
 | **Daemon Total Working Set** | 54.04 MB | **13.3 MB** | **−75.4%** |
-| **Daemon Binary (`winperfwidget.exe`)** | 5.29 MB | **1.22 MB** | **−76.9%** |
+| **Daemon Binary (`winperf.exe`)** | 5.29 MB | **1.22 MB** | **−76.9%** |
 | **Resident Threads / OS Handles** | 13 / 331 | **6 / 180** | **−54% / −46%** |
 | **Daemon PE Imports** | 22 DLLs | **11 DLLs** | **−50%** |
 | **Idle Daemon CPU** *(system-wide)* | ~0.04% | **~0.01%** | **−75%** |
-| **On-Demand UI (`winperfwidget-ui.exe`, Private WS)** | ~68–76 MB *(v1.2.0)* | **~17–22 MB** *(v1.2.1)* | **−75%**, *0 MB when closed* |
+| **On-Demand UI (`winperf-ui.exe`, Private WS)** | ~68–76 MB *(v1.2.0)* | **~17–22 MB** *(v1.2.1)* | **−75%**, *0 MB when closed* |
 
 ---
 
@@ -249,13 +249,13 @@ Measured on **Windows 11 Home 26H2** (AMD Ryzen 9 9900X3D 12C/24T, 64 GB DDR5 60
 cargo test
 
 # Build optimized static-CRT release binaries (tiny daemon + widget provider + ephemeral UI)
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
-cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperf --bin winperf-widget
+cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperf-ui
 
 # Verify zero non-inbox MSVC runtime DLL imports on all three binaries
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-widget.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf-widget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf-ui.exe
 
 # Package unsigned Microsoft Store MSIX + .msixupload bundle
 node scripts/build-msix.mjs --skip-build
@@ -287,8 +287,8 @@ For Microsoft Partner Center submission notes (`runFullTrust` justification) and
 ├── scripts/                # Icon generator, MSIX packager, PE import verifier & CI script
 ├── src/
 │   ├── telemetry/          # Zero-PDH/Zero-WMI collectors (Perflib V2/RAPL, D3DKMT, IOCTL disk, cpuid/SMBIOS/UEFI, NVML)
-│   ├── ui/                 # Ephemeral egui/Direct3D 11 Flyout, Studio dashboard, charts & 9 views (winperfwidget-ui.exe)
-│   ├── widget/             # Widgets board provider: engine, Adaptive Card & WinRT bindings (winperfwidget-widget.exe)
+│   ├── ui/                 # Ephemeral egui/Direct3D 11 Flyout, Studio dashboard, charts & 9 views (winperf-ui.exe)
+│   ├── widget/             # Widgets board provider: engine, Adaptive Card & WinRT bindings (winperf-widget.exe)
 │   └── win32/              # Daemon loop, SDF+SSE2 ARGB taskbar pill, tray & DWM helpers
 ├── build.rs                # Embedded Windows icon, version metadata & PerMonitorV2 manifest
 ├── CHANGELOG.md            # Release history

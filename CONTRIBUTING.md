@@ -14,13 +14,13 @@ Thank you for your interest in contributing to **WinPerfWidget**! This project i
 cargo test
 
 # Build optimized static-CRT release binaries (tiny daemon + widget provider + ephemeral UI)
-cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperfwidget --bin winperfwidget-widget
-cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperfwidget-ui
+cargo build --release --target x86_64-pc-windows-msvc --no-default-features --bin winperf --bin winperf-widget
+cargo build --release --target x86_64-pc-windows-msvc --features ui --bin winperf-ui
 
 # Verify zero non-inbox MSVC runtime DLL imports on all three binaries
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-widget.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperfwidget-ui.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf-widget.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify-win-imports.ps1 -Path target\x86_64-pc-windows-msvc\release\winperf-ui.exe
 
 # Package MSIX for Microsoft Store
 node scripts/build-msix.mjs --skip-build

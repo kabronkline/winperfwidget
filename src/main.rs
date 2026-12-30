@@ -29,7 +29,7 @@ fn spawn_ui_binary(mode: &str, tab: Option<&str>, smoke_secs: Option<u64>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let ui_exe = exe.with_file_name("winperfwidget-ui.exe");
+    let ui_exe = exe.with_file_name("winperf-ui.exe");
     let mut cmd = Command::new(ui_exe);
     cmd.arg("--ui").arg(mode);
     if let Some(t) = tab {

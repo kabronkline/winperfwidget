@@ -14,8 +14,8 @@ fn main() {
         res.set("CompanyName", "Kabron Kline");
         // Task Manager and the taskbar settings show this as the name of the app.
         res.set("FileDescription", "Performance");
-        res.set("InternalName", "winperfwidget");
-        res.set("OriginalFilename", "winperfwidget.exe");
+        res.set("InternalName", "winperf");
+        res.set("OriginalFilename", "winperf.exe");
         res.set("LegalCopyright", "Copyright (c) 2026 Kabron Kline (MIT License)");
         res.set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -39,9 +39,9 @@ fn main() {
 </assembly>"#,
         );
         // Shrink default heap & main thread stack reserve on the resident daemon only
-        // (1 MB -> 64 KB heap / 128 KB stack) without affecting winperfwidget-ui.exe.
-        println!("cargo:rustc-link-arg-bin=winperfwidget=/HEAP:65536,4096");
-        println!("cargo:rustc-link-arg-bin=winperfwidget=/STACK:131072,4096");
+        // (1 MB -> 64 KB heap / 128 KB stack) without affecting winperf-ui.exe.
+        println!("cargo:rustc-link-arg-bin=winperf=/HEAP:65536,4096");
+        println!("cargo:rustc-link-arg-bin=winperf=/STACK:131072,4096");
         res.compile().expect("Failed to compile Windows resources");
     }
 }

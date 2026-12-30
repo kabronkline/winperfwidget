@@ -436,7 +436,7 @@ impl Engine {
 /// meant to switch apps.
 fn open_app(link: &str) {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe.with_file_name("winperfwidget.exe")).arg(link).spawn();
+        let _ = Command::new(exe.with_file_name("winperf.exe")).arg(link).spawn();
     }
 }
 

@@ -7,23 +7,23 @@ authors = ["Kabron Kline <kabronkline@gmail.com>"]
 description = "Ultra-lightweight pure native Rust Windows 11 taskbar performance widget and historical telemetry studio"
 repository = "https://github.com/kabronkline/winperfwidget"
 keywords = ["windows", "performance", "monitor", "taskbar", "telemetry"]
-default-run = "winperfwidget"
+default-run = "winperf"
 
 [features]
 default = []
 ui = ["dep:egui", "dep:egui-winit", "dep:rfd", "dep:winit"]
 
 [[bin]]
-name = "winperfwidget"
+name = "winperf"
 path = "src/main.rs"
 
 [[bin]]
-name = "winperfwidget-ui"
+name = "winperf-ui"
 path = "src/ui_main.rs"
 required-features = ["ui"]
 
 [[bin]]
-name = "winperfwidget-widget"
+name = "winperf-widget"
 path = "src/widget_main.rs"
 
 [profile.release]

@@ -93,7 +93,7 @@ jobs:
           MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
           MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
         run: |
-          node scripts/build-msix.mjs --skip-build --exe=target/x86_64-pc-windows-msvc/release/winperfwidget.exe
+          node scripts/build-msix.mjs --skip-build --exe=target/x86_64-pc-windows-msvc/release/winperf.exe
 
       - name: Upload Microsoft Store MSIX artifact
         uses: actions/upload-artifact@v4

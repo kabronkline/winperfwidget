@@ -95,7 +95,7 @@ function escapeXmlText(value) {
     .replace(/'/g, '&apos;');
 }
 
-// Lets the Widgets board start winperfwidget-widget.exe and offer its widget.
+// Lets the Widgets board start winperf-widget.exe and offer its widget.
 function renderWidgetExtensions() {
   const sizes = ['small', 'medium', 'large']
     .map((size) => `<Capability><Size Name="${size}" /></Capability>`)
@@ -104,7 +104,7 @@ function renderWidgetExtensions() {
     `<Screenshots><Screenshot Path="assets\\WidgetScreenshot${theme}.png" DisplayAltText="CPU, memory, GPU and network charts" /></Screenshots>`;
   return `<com:Extension Category="windows.comServer">
           <com:ComServer>
-            <com:ExeServer Executable="app\\winperfwidget-widget.exe" DisplayName="${appName}">
+            <com:ExeServer Executable="app\\winperf-widget.exe" DisplayName="${appName}">
               <com:Class Id="${widgetClassId}" DisplayName="${appName}" />
             </com:ExeServer>
           </com:ComServer>
@@ -154,7 +154,7 @@ function renderAppxManifest(opts) {
     maxVersionTested: '10.0.26100.0',
     capabilities: '<Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>',
     applicationId: 'WinPerfWidget',
-    executable: 'app\\winperfwidget.exe',
+    executable: 'app\\winperf.exe',
     backgroundColor: 'transparent',
     square150x150Logo: 'assets\\Square150x150Logo.png',
     square44x44Logo: 'assets\\Square44x44Logo.png',
@@ -166,7 +166,7 @@ function renderAppxManifest(opts) {
             <uap:DisplayName>${appName}</uap:DisplayName>
           </uap3:Protocol>
         </uap3:Extension>
-        <desktop:Extension Category="windows.startupTask" Executable="app\\winperfwidget.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--background">
+        <desktop:Extension Category="windows.startupTask" Executable="app\\winperf.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--background">
           <desktop:StartupTask TaskId="WinPerfWidgetStartup" Enabled="false" DisplayName="${appName}" />
         </desktop:Extension>
         ${renderWidgetExtensions()}
@@ -216,9 +216,9 @@ function verifyMsixArchive(msixPath, expected) {
 
   const requiredEntries = [
     'AppxManifest.xml',
-    'app/winperfwidget.exe',
-    'app/winperfwidget-ui.exe',
-    'app/winperfwidget-widget.exe',
+    'app/winperf.exe',
+    'app/winperf-ui.exe',
+    'app/winperf-widget.exe',
     'assets/StoreLogo.png',
     'assets/Square44x44Logo.png',
     'assets/Square150x150Logo.png',
@@ -335,18 +335,18 @@ function main() {
   const displayName = 'WinPerfWidget';
 
   if (!opts.skipBuild) {
-    console.log('Building Pure Rust Windows winperfwidget.exe (daemon), winperfwidget-widget.exe and winperfwidget-ui.exe...');
+    console.log('Building Pure Rust Windows winperf.exe (daemon), winperf-widget.exe and winperf-ui.exe...');
     runCommand(
       'cargo',
       [
         'build', '--release', '--target', 'x86_64-pc-windows-msvc', '--no-default-features',
-        '--bin', 'winperfwidget', '--bin', 'winperfwidget-widget',
+        '--bin', 'winperf', '--bin', 'winperf-widget',
       ],
       rootDir,
     );
     runCommand(
       'cargo',
-      ['build', '--release', '--target', 'x86_64-pc-windows-msvc', '--features', 'ui', '--bin', 'winperfwidget-ui'],
+      ['build', '--release', '--target', 'x86_64-pc-windows-msvc', '--features', 'ui', '--bin', 'winperf-ui'],
       rootDir,
     );
   }
@@ -354,14 +354,14 @@ function main() {
   const exeCandidates = opts.exePath
     ? [opts.exePath]
     : [
-        path.join(rootDir, 'target', 'x86_64-pc-windows-msvc', 'release', 'winperfwidget.exe'),
-        path.join(rootDir, 'target', 'release', 'winperfwidget.exe'),
+        path.join(rootDir, 'target', 'x86_64-pc-windows-msvc', 'release', 'winperf.exe'),
+        path.join(rootDir, 'target', 'release', 'winperf.exe'),
       ];
   const exePath = exeCandidates.find((p) => fs.existsSync(p));
   if (!exePath) {
-    throw new Error(`winperfwidget.exe not found. Checked:\n  - ${exeCandidates.join('\n  - ')}`);
+    throw new Error(`winperf.exe not found. Checked:\n  - ${exeCandidates.join('\n  - ')}`);
   }
-  const otherExePaths = ['winperfwidget-ui.exe', 'winperfwidget-widget.exe'].map((name) =>
+  const otherExePaths = ['winperf-ui.exe', 'winperf-widget.exe'].map((name) =>
     path.join(path.dirname(exePath), name),
   );
   for (const p of otherExePaths) {
@@ -375,7 +375,7 @@ function main() {
   fs.mkdirSync(stageAppDir, { recursive: true });
   fs.mkdirSync(stageAssetsDir, { recursive: true });
 
-  fs.copyFileSync(exePath, path.join(stageAppDir, 'winperfwidget.exe'));
+  fs.copyFileSync(exePath, path.join(stageAppDir, 'winperf.exe'));
   for (const p of otherExePaths) {
     fs.copyFileSync(p, path.join(stageAppDir, path.basename(p)));
   }
