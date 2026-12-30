@@ -2,7 +2,7 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
-## [Unreleased]
+## [1.3.1] — 2026-12-30
 ### Changed
 - **Turning off Widgets in Windows also hides the taskbar readings.** With the Widgets switch under Settings → Personalization → Taskbar they go and come back at the same moment as Weather. Before, they stayed and moved into its place. To have them without Widgets, choose **Show on Taskbar** in the menu of the tray icon, or clear the new option under Customize → Taskbar. Floating readings always stay.
 
