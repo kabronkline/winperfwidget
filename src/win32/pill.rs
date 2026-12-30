@@ -11,7 +11,7 @@ use crate::config::{
 use crate::format::{format_net_compact, format_temp};
 use crate::model::{MonitorInfo, TelemetrySample};
 use crate::telemetry::system_state::query_theme_state;
-use crate::win32::dwm::{taskbar_items, taskbar_rect_for_monitor, TaskbarItems};
+use crate::win32::dwm::{taskbar_items, taskbar_rect_for_monitor, taskbar_window, TaskbarItems};
 use std::collections::VecDeque;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect, SetWindowPos,
-    ShowWindow, UpdateLayeredWindow, GW_HWNDPREV,
+    CreateWindowExW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, GWLP_HWNDPARENT, GW_HWNDPREV, GW_OWNER,
     HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -825,7 +825,25 @@ impl PillWindow {
         }
     }
 
-    /// Raises the pill when the taskbar has moved above it. Re-asserting HWND_TOPMOST costs about
+    /// Ties the pill to the taskbar it is on, so that Windows keeps it above that one at all times.
+    /// Otherwise it is gone for a moment whenever the taskbar comes to the front, as it does when the
+    /// Widgets board closes.
+    ///
+    /// The tie ends by itself when Explorer restarts, so this is called again and again. A child
+    /// window of the taskbar would be destroyed at that point.
+    pub fn tie_to_taskbar(&self, cfg: &AppConfig, monitors: &[MonitorInfo], fullscreen: bool) {
+        let mon = monitors.get(cfg.pill.monitor_index).or_else(|| monitors.first());
+        // The taskbar goes behind an app in full screen, where the pill may be wanted nevertheless.
+        let on_bar = cfg.pill.anchor != PillAnchor::Floating && !fullscreen;
+        let bar = mon.filter(|_| on_bar).and_then(taskbar_window).unwrap_or_default();
+        unsafe {
+            if GetWindow(self.hwnd, GW_OWNER).unwrap_or_default() != bar {
+                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, bar.0 as isize);
+            }
+        }
+    }
+
+    /// Raises the pill when a taskbar has moved above it. Re-asserting HWND_TOPMOST costs about
     /// as much as drawing the pill, so it is only done when the z-order actually changed.
     pub fn keep_on_top(&self) {
         if !self.visible || !self.taskbar_is_above() {
@@ -914,7 +932,11 @@ impl PillWindow {
             .unwrap_or(1.0);
         self.ensure_fonts(scale);
 
+        // Without a box of its own the pill looks like the taskbar's buttons, and its text has to be
+        // readable on the taskbar.
+        let bare = cfg.pill.bg_opacity <= 0.0;
         let is_dark = match cfg.theme.mode {
+            _ if bare => !sys.system_light_theme,
             ThemeMode::Auto => !sys.system_light_theme,
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
@@ -1016,6 +1038,17 @@ impl PillWindow {
             )
         };
 
+        // The colors of a taskbar button in Windows 11. An alert still gets the box in its color.
+        let (bg, border) = if !bare || is_crit || is_warn {
+            (if bare { Rgba { a: 1.0, ..bg } } else { bg }, cfg.pill.show_border.then_some(border))
+        } else if !self.hovered {
+            (Rgba::from_u8(0, 0, 0, 0.0), None)
+        } else if is_dark {
+            (Rgba::from_u8(255, 255, 255, 0.06), Some(Rgba::from_u8(255, 255, 255, 0.07)))
+        } else {
+            (Rgba::from_u8(255, 255, 255, 0.60), Some(Rgba::from_u8(0, 0, 0, 0.06)))
+        };
+
         unsafe {
             let buf_len = (self.dib_w * self.dib_h * 4) as usize;
             let px = std::slice::from_raw_parts_mut(self.bits, buf_len);
@@ -1025,6 +1058,8 @@ impl PillWindow {
                 h: self.dib_h,
             };
             canvas.clear();
+            // Clicks go through a pixel that is fully transparent, so none may be.
+            canvas.px.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 1);
 
             let fw = self.dib_w as f32;
             let fh = self.dib_h as f32;
@@ -1036,7 +1071,7 @@ impl PillWindow {
                 fh - pad_edge,
                 cfg.pill.corner_radius * scale,
                 bg,
-                cfg.pill.show_border.then_some((border, 1.0 * scale)),
+                border.map(|color| (color, 1.0 * scale)),
             );
 
             let active_metrics: Vec<_> = cfg.pill.metrics.iter().filter(|m| m.enabled).take(readings).collect();

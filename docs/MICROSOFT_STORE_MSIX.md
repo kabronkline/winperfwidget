@@ -88,11 +88,11 @@ Why runFullTrust is required:
 5. The package has a widget for the Windows 11 Widgets board. Its provider (winperfwidget-widget.exe) is an out-of-process COM server that Windows starts for the board. It takes readings only while the board shows the widget, and ends a minute later.
 
 How reviewers can test the app:
-1. Launch the app, which the Start menu lists as "Performance" — the taskbar pill appears and the full Performance & History Studio opens on first launch.
-2. Click the taskbar pill to toggle the compact flyout, or browse Overview, CPU, Memory, Disk, Network, GPU, Sensors & Firmware, History & Compare, Processes, and Customize tabs.
+1. Launch the app, which the Start menu lists as "Performance" — live readings appear on the taskbar and the full Performance & History Studio opens on first launch.
+2. Click the readings on the taskbar to open the Windows Widgets board, click the tray icon to toggle the compact quick view, or browse Overview, CPU, Memory, Disk, Network, GPU, Sensors & Firmware, History & Compare, Processes, and Customize tabs.
 3. Deep links such as winperfwidget://tab/sensors open directly to the requested tab.
 4. On Windows 11, open the Widgets board (Win+W), choose "Add widgets" and pin "Performance". If it is not listed, sign out and in once, because the Widgets service of Windows can miss a new app. It shows live CPU, memory, GPU and network charts in three sizes, and a click on a chart opens it in the Performance & History Studio.
-5. Right-click the taskbar pill or system tray icon and choose "Quit" to exit cleanly.
+5. Right-click the readings on the taskbar or the system tray icon and choose "Quit" to exit cleanly.
 ```
 
 ---

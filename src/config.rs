@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Raised whenever saved settings have to be changed on loading; see [`AppConfig::migrated`].
-const CONFIG_VERSION: u32 = 1;
+const CONFIG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,13 +53,16 @@ impl Default for PillAnchor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PillClickAction {
+    /// Opens the Widgets board, as the Weather button does. Where that cannot show the widget, it
+    /// opens the flyout.
+    OpenWidgets,
     ToggleFlyout,
     OpenDashboard,
 }
 
 impl Default for PillClickAction {
     fn default() -> Self {
-        Self::ToggleFlyout
+        Self::OpenWidgets
     }
 }
 
@@ -163,11 +166,12 @@ impl Default for PillConfig {
             width: 316,
             height: 36,
             corner_radius: 8.0,
-            bg_opacity: 1.0,
-            show_border: true,
+            // Without a box of its own, as the taskbar's buttons.
+            bg_opacity: 0.0,
+            show_border: false,
             open_on_hover: false,
             hover_delay_ms: 300,
-            click_action: PillClickAction::ToggleFlyout,
+            click_action: PillClickAction::OpenWidgets,
             auto_hide_fullscreen: true,
             metrics: vec![
                 PillMetricConfig {
@@ -1043,12 +1047,20 @@ impl AppConfig {
 
     /// Brings settings that an older version has saved up to date.
     fn migrated(mut self) -> Self {
-        if self.version < 1 {
-            // Every value is saved, so the old default has to be told from a choice by its number.
-            let old_default = 0.78;
-            let pills = self.profiles.iter_mut().map(|p| &mut p.snapshot.pill);
-            for pill in pills.chain([&mut self.pill]).filter(|p| p.bg_opacity == old_default) {
-                pill.bg_opacity = PillConfig::default().bg_opacity;
+        // Every value is saved, so an old default has to be told from a choice by its value.
+        let pills = self.profiles.iter_mut().map(|p| &mut p.snapshot.pill);
+        for pill in pills.chain([&mut self.pill]) {
+            if self.version < 1 && pill.bg_opacity == 0.78 {
+                pill.bg_opacity = 1.0;
+            }
+            if self.version < 2 {
+                let new = PillConfig::default();
+                if pill.bg_opacity == 1.0 && pill.show_border {
+                    (pill.bg_opacity, pill.show_border) = (new.bg_opacity, new.show_border);
+                }
+                if pill.click_action == PillClickAction::ToggleFlyout {
+                    pill.click_action = new.click_action;
+                }
             }
         }
         self.version = CONFIG_VERSION;
@@ -1125,24 +1137,44 @@ mod tests {
     }
 
     #[test]
-    fn test_old_default_opacity_becomes_solid_once() {
+    fn test_old_default_look_is_replaced_once() {
         let load = |json: &str| AppConfig::import_json(json).unwrap();
-        // Written by 1.0.1 without anyone touching the slider, and with a chosen value.
-        assert_eq!(load(r#"{"pill": {"bg_opacity": 0.78}}"#).pill.bg_opacity, 1.0);
-        assert_eq!(load(r#"{"pill": {"bg_opacity": 0.6}}"#).pill.bg_opacity, 0.6);
+        let look = |json: &str| {
+            let pill = load(json).pill;
+            (pill.bg_opacity, pill.show_border)
+        };
+        // Written by 1.0.1 and by 1.2.2 without anyone touching the slider, and with chosen values.
+        assert_eq!(look(r#"{"pill": {"bg_opacity": 0.78, "show_border": true}}"#), (0.0, false));
+        assert_eq!(look(r#"{"version": 1, "pill": {"bg_opacity": 1.0, "show_border": true}}"#), (0.0, false));
+        assert_eq!(look(r#"{"pill": {"bg_opacity": 0.6, "show_border": true}}"#), (0.6, true));
+        assert_eq!(look(r#"{"version": 1, "pill": {"bg_opacity": 1.0, "show_border": false}}"#), (1.0, false));
 
         let mut old = AppConfig { version: 0, ..Default::default() };
-        old.pill.bg_opacity = 0.78;
+        (old.pill.bg_opacity, old.pill.show_border) = (0.78, true);
         old.save_custom_profile("Mine".into());
         old.pill.bg_opacity = 0.5;
         let loaded = load(&old.export_json().unwrap());
         assert_eq!(loaded.pill.bg_opacity, 0.5);
-        assert_eq!(loaded.profiles[0].snapshot.pill.bg_opacity, 1.0);
+        assert_eq!(loaded.profiles[0].snapshot.pill.bg_opacity, 0.0);
 
-        // From then on 0.78 is a choice like any other.
+        // From then on the old defaults are choices like any other.
         let mut chosen = loaded;
-        chosen.pill.bg_opacity = 0.78;
-        assert_eq!(load(&chosen.export_json().unwrap()).pill.bg_opacity, 0.78);
+        for opacity in [0.78, 1.0] {
+            (chosen.pill.bg_opacity, chosen.pill.show_border) = (opacity, true);
+            assert_eq!(look(&chosen.export_json().unwrap()), (opacity, true));
+        }
+    }
+
+    #[test]
+    fn test_old_default_click_is_replaced_once() {
+        let click = |json: &str| AppConfig::import_json(json).unwrap().pill.click_action;
+        let old = |action| format!(r#"{{"version": 1, "pill": {{"click_action": "{action}"}}}}"#);
+        assert_eq!(click(&old("ToggleFlyout")), PillClickAction::OpenWidgets);
+        assert_eq!(click(&old("OpenDashboard")), PillClickAction::OpenDashboard);
+
+        let mut chosen = AppConfig::default();
+        chosen.pill.click_action = PillClickAction::ToggleFlyout;
+        assert_eq!(click(&chosen.export_json().unwrap()), PillClickAction::ToggleFlyout);
     }
 
     #[test]

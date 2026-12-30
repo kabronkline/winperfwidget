@@ -1,7 +1,7 @@
 use crate::model::{BatteryStatus, SystemStateSample};
 use crate::telemetry::inventory::{reg_read_binary, reg_read_dword, reg_read_string};
 use std::cell::RefCell;
-use windows::core::{s, w, PCWSTR};
+use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -12,7 +12,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    AssocQueryStringW, ShellExecuteW, SHQueryUserNotificationState, ASSOCF_IS_PROTOCOL,
+    ASSOCSTR_PROGID, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -52,6 +53,24 @@ pub fn open_uri(target: &str) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// Opens the Widgets board. Returns `false` if this PC has none.
+pub fn open_widgets_board() -> bool {
+    let has_board = has_protocol(w!("ms-widgetboard"));
+    if has_board {
+        open_uri("ms-widgetboard:");
+    }
+    has_board
+}
+
+/// Whether an app is there for links of this kind. Opening one without makes Windows ask for an app.
+fn has_protocol(scheme: PCWSTR) -> bool {
+    let mut len = 0;
+    let found = unsafe {
+        AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_PROGID, scheme, PCWSTR::null(), PWSTR::null(), &mut len)
+    };
+    found.is_ok() && len > 1
 }
 
 fn query_battery_status() -> BatteryStatus {
@@ -363,6 +382,12 @@ pub fn set_launch_at_startup(enable: bool) {
 mod tests {
     use super::*;
     use windows::Win32::System::Registry::{RegCreateKeyW, RegDeleteKeyW, REG_DWORD};
+
+    #[test]
+    fn test_link_without_an_app_is_noticed() {
+        assert!(has_protocol(w!("http")));
+        assert!(!has_protocol(w!("wpw-no-such-link")));
+    }
 
     fn set_value(key: HKEY, name: PCWSTR, value: u32) {
         let set = unsafe { RegSetValueExW(key, name, 0, REG_DWORD, Some(&value.to_le_bytes())) };

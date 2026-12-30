@@ -225,7 +225,7 @@ impl crate::ui::window::Page for FlyoutApp {
                         let pin_col = if self.pinned { palette.accent } else { palette.text_secondary };
                         if ui
                             .button(RichText::new(if self.pinned { "📌" } else { "📍" }).size(12.0).color(pin_col))
-                            .on_hover_text(if self.pinned { "Pinned open" } else { "Pin flyout open" })
+                            .on_hover_text(if self.pinned { "Pinned open" } else { "Keep open" })
                             .clicked()
                         {
                             self.pinned = !self.pinned;

@@ -109,30 +109,38 @@ pub struct TaskbarItems {
     pub tray: Option<i32>,
 }
 
+/// Place of a window, if it is on the monitor.
+fn rect_on(mon: &MonitorInfo, hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    let on_monitor = r.left < mon.x + mon.width && r.right > mon.x && r.top < mon.y + mon.height && r.bottom > mon.y;
+    (on_monitor && r.right > r.left).then_some(r)
+}
+
+/// The taskbar of the monitor, if it has one.
+pub fn taskbar_window(mon: &MonitorInfo) -> Option<HWND> {
+    let class = if mon.primary { w!("Shell_TrayWnd") } else { w!("Shell_SecondaryTrayWnd") };
+    let mut bar = HWND::default();
+    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), bar, class, None) } {
+        bar = next;
+        if rect_on(mon, bar).is_some() {
+            return Some(bar);
+        }
+    }
+    None
+}
+
 /// `None` when the monitor has no taskbar.
 ///
 /// Explorer keeps a window for each of the two where it draws them. It also has one for the app
 /// icons, but that one ends far too early to be of use.
 pub fn taskbar_items(mon: &MonitorInfo) -> Option<TaskbarItems> {
-    let rect_of = |hwnd: HWND| {
-        let mut r = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
-        let on_monitor = r.left < mon.x + mon.width && r.right > mon.x && r.top < mon.y + mon.height && r.bottom > mon.y;
-        (on_monitor && r.right > r.left).then_some(r)
-    };
-    let class = if mon.primary { w!("Shell_TrayWnd") } else { w!("Shell_SecondaryTrayWnd") };
-    let mut bar = HWND::default();
-    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), bar, class, None) } {
-        bar = next;
-        if rect_of(bar).is_some() {
-            let item = |class| rect_of(unsafe { FindWindowExW(bar, HWND::default(), class, None) }.ok()?);
-            return Some(TaskbarItems {
-                start: item(w!("Start")).map(|r| (r.left, r.right)),
-                tray: item(w!("TrayNotifyWnd")).map(|r| r.left),
-            });
-        }
-    }
-    None
+    let bar = taskbar_window(mon)?;
+    let item = |class| rect_on(mon, unsafe { FindWindowExW(bar, HWND::default(), class, None) }.ok()?);
+    Some(TaskbarItems {
+        start: item(w!("Start")).map(|r| (r.left, r.right)),
+        tray: item(w!("TrayNotifyWnd")).map(|r| r.left),
+    })
 }
 
 #[allow(dead_code)]

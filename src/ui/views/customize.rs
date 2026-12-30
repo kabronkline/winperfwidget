@@ -9,10 +9,10 @@ use egui::{Color32, RichText, Sense, Vec2};
 
 const TABS: &[&str] = &[
     "Profiles & Presets",
-    "Taskbar Pill",
+    "Taskbar",
     "Theme & Colors",
     "Charts & Telemetry",
-    "Layout & Flyout",
+    "Layout & Quick View",
     "Alerts & Thresholds",
     "About & Privacy",
 ];
@@ -20,7 +20,7 @@ const TABS: &[&str] = &[
 pub fn draw(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) {
     ui.label(RichText::new("Customize Studio").size(26.0).strong());
     ui.label(
-        RichText::new("Every change applies live to the taskbar pill, flyout, and studio.")
+        RichText::new("Every change applies live to the taskbar, the quick view and this window.")
             .size(12.0)
             .color(palette.text_secondary),
     );
@@ -115,7 +115,7 @@ fn draw_profiles_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolv
                 ("task-manager-plus", "Default (Task Manager+)"),
                 ("gaming-hud", "Gaming HUD"),
                 ("dev-server", "Dev & Server Monitor"),
-                ("minimal-pill", "Minimalist Pill"),
+                ("minimal-pill", "Minimalist"),
             ] {
                 if ui.button(label).clicked() {
                     app.config.apply_builtin_workspace(id);
@@ -218,9 +218,9 @@ fn draw_profiles_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolv
 fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) -> bool {
     let mut changed = false;
     card_frame(palette).show(ui, |ui| {
-        ui.label(RichText::new("Taskbar Pill Behavior & Position").size(14.0).strong());
+        ui.label(RichText::new("Readings on the Taskbar").size(14.0).strong());
         ui.add_space(6.0);
-        changed |= ui.checkbox(&mut app.config.pill.enabled, "Show taskbar pill").changed();
+        changed |= ui.checkbox(&mut app.config.pill.enabled, "Show readings on the taskbar").changed();
         changed |= ui.checkbox(&mut app.config.pill.auto_hide_fullscreen, "Auto-hide in fullscreen apps / games").changed();
         if crate::telemetry::system_state::is_msix_packaged() {
             ui.horizontal(|ui| {
@@ -232,7 +232,7 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
         } else {
             changed |= ui.checkbox(&mut app.config.telemetry.launch_at_startup, "Launch on Windows startup").changed();
         }
-        changed |= ui.checkbox(&mut app.config.pill.open_on_hover, "Open flyout on hover").changed();
+        changed |= ui.checkbox(&mut app.config.pill.open_on_hover, "Open the quick view on hover").changed();
         if app.config.pill.open_on_hover {
             changed |= ui.add(egui::Slider::new(&mut app.config.pill.hover_delay_ms, 100..=900).text("Hover delay (ms)")).changed();
         }
@@ -254,16 +254,25 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
         });
 
         ui.horizontal(|ui| {
-            ui.label("Click action:");
-            if ui.selectable_label(app.config.pill.click_action == PillClickAction::ToggleFlyout, "Open Flyout").clicked() {
-                app.config.pill.click_action = PillClickAction::ToggleFlyout;
-                changed = true;
-            }
-            if ui.selectable_label(app.config.pill.click_action == PillClickAction::OpenDashboard, "Open Full Dashboard").clicked() {
-                app.config.pill.click_action = PillClickAction::OpenDashboard;
-                changed = true;
+            ui.label("A click opens:");
+            for (action, label) in [
+                (PillClickAction::OpenWidgets, "Widgets Board"),
+                (PillClickAction::ToggleFlyout, "Quick View"),
+                (PillClickAction::OpenDashboard, "Full Dashboard"),
+            ] {
+                if ui.selectable_label(app.config.pill.click_action == action, label).clicked() {
+                    app.config.pill.click_action = action;
+                    changed = true;
+                }
             }
         });
+        if app.config.pill.click_action == PillClickAction::OpenWidgets {
+            ui.label(
+                RichText::new("The Widgets board is the panel that the Weather button opens. On a PC without it, a click opens the quick view.")
+                    .size(11.0)
+                    .color(palette.text_secondary),
+            );
+        }
 
         if !app.monitors.is_empty() {
             ui.horizontal(|ui| {
@@ -282,12 +291,12 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.width, 140..=520).text("Width (px)")).changed();
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.height, 28..=46).text("Height (px)")).changed();
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.corner_radius, 0.0..=22.0).text("Corner radius")).changed();
-        changed |= ui.add(egui::Slider::new(&mut app.config.pill.bg_opacity, 0.3..=1.0).text("Opacity")).changed();
+        changed |= ui.add(egui::Slider::new(&mut app.config.pill.bg_opacity, 0.0..=1.0).text("Background (0 = none, like Weather)")).changed();
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.offset_x, -200..=600).text("X offset")).changed();
         changed |= ui.add(egui::Slider::new(&mut app.config.pill.offset_y, -20..=20).text("Y offset")).changed();
         if app.config.pill.anchor != PillAnchor::Floating {
             ui.label(
-                RichText::new("The pill keeps clear of Start, the Weather button and the tray. Where room is short it shows fewer readings.")
+                RichText::new("The readings keep clear of Start, the Weather button and the tray. Where room is short there are fewer of them.")
                     .size(11.0)
                     .color(palette.text_secondary),
             );
@@ -297,7 +306,7 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
 
     ui.add_space(10.0);
     card_frame(palette).show(ui, |ui| {
-        ui.label(RichText::new("Pill Metric Composer").size(14.0).strong());
+        ui.label(RichText::new("Which Readings").size(14.0).strong());
         ui.add_space(6.0);
         let len = app.config.pill.metrics.len();
         let mut swap: Option<(usize, usize)> = None;
@@ -339,7 +348,7 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
                 app.config.telemetry.resource_mode = ResourceMode::UltraLight;
                 changed = true;
             }
-            if ui.selectable_label(app.config.telemetry.resource_mode == ResourceMode::InstantFlyout, "Keep Flyout Warm").clicked() {
+            if ui.selectable_label(app.config.telemetry.resource_mode == ResourceMode::InstantFlyout, "Keep Quick View Warm").clicked() {
                 app.config.telemetry.resource_mode = ResourceMode::InstantFlyout;
                 changed = true;
             }
@@ -371,7 +380,7 @@ fn draw_theme_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedP
         }
         ui.add_space(4.0);
         changed |= ui.checkbox(&mut app.config.theme.sync_windows_accent, "Sync Windows 11 Accent Color").changed();
-        changed |= ui.checkbox(&mut app.config.theme.flyout_follow_apps_theme, "Flyout follows Apps theme (instead of Taskbar/Shell)").changed();
+        changed |= ui.checkbox(&mut app.config.theme.flyout_follow_apps_theme, "Quick view follows Apps theme (instead of Taskbar/Shell)").changed();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Theme mode:");
@@ -567,7 +576,7 @@ fn draw_charts_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolved
         changed |= ui
             .checkbox(
                 &mut app.config.telemetry.always_on_nvml,
-                "Always-on NVIDIA NVML in background pill (exact Watts/throttling, +~19 MB RAM)",
+                "Always-on NVIDIA NVML in the background (exact Watts/throttling, +~19 MB RAM)",
             )
             .changed();
     });
@@ -578,10 +587,10 @@ fn draw_charts_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolved
 fn draw_layout_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPalette) -> bool {
     let mut changed = false;
     card_frame(palette).show(ui, |ui| {
-        ui.label(RichText::new("Flyout Size & Cards").size(14.0).strong());
+        ui.label(RichText::new("Quick View Size & Cards").size(14.0).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("Flyout size:");
+            ui.label("Quick view size:");
             for (sz, lbl) in [
                 (FlyoutSize::Compact, "Compact (420×520)"),
                 (FlyoutSize::Standard, "Standard (480×620)"),
@@ -649,7 +658,7 @@ fn draw_alerts_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &Resolved
     card_frame(palette).show(ui, |ui| {
         ui.label(RichText::new("Alert & Spike Thresholds").size(14.0).strong());
         ui.add_space(6.0);
-        changed |= ui.checkbox(&mut app.config.alerts.pill_flash_on_alert, "Highlight taskbar pill on alert").changed();
+        changed |= ui.checkbox(&mut app.config.alerts.pill_flash_on_alert, "Highlight the readings on the taskbar on alert").changed();
         changed |= ui.checkbox(&mut app.config.alerts.show_spike_markers, "Show spike markers on history charts").changed();
         ui.add_space(8.0);
 
@@ -758,7 +767,7 @@ fn draw_about_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedP
                 ("Ctrl + ,", "Open Customize Studio"),
                 ("Ctrl + E", "Export active history window as CSV"),
                 ("F1", "Open About & Privacy"),
-                ("Esc (Flyout)", "Dismiss unpinned flyout"),
+                ("Esc (Quick View)", "Close it unless it is kept open"),
                 ("Drag / Dbl-Click", "Brush-zoom any chart / reset zoom"),
             ] {
                 ui.label(RichText::new(k).size(11.5).monospace().strong().color(palette.accent));

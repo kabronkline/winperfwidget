@@ -2,6 +2,15 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [Unreleased]
+### Changed
+- **A click on the taskbar readings opens the Widgets board**, the panel that the Weather button opens. A second click closes it. Before, it opened a window of the app. That window, now called quick view, stays in the right-click menu and on the tray icon, and Customize → Taskbar sets what a click opens.
+- **Taskbar readings look like the Weather button:** no box around them, and a light highlight under the mouse pointer. Settings with the old default look and click change over once; a chosen opacity or click action stays.
+- **Clearer names:** "taskbar pill" is now "readings on the taskbar", and "flyout" is "quick view".
+
+### Fixed
+- **Taskbar readings gone for a moment:** they stay visible when the Widgets board opens or closes and when the taskbar is clicked. Before, the taskbar could cover them for up to three seconds.
+
 ## [1.2.2] — 2026-12-29
 ### Fixed
 - **Busy cursor over the taskbar pill:** the mouse pointer stays an arrow. Before, it turned into the spinning circle for as long as it was over the pill.

@@ -45,7 +45,12 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
 
-    if mode == "dashboard" {
+    if mode == "widgets-board" {
+        // Windows 10 has no board, and on Windows 11 it can be uninstalled.
+        if !telemetry::system_state::open_widgets_board() {
+            let _ = ipc::try_send_oneshot(ipc::ClientMsg::ToggleFlyout);
+        }
+    } else if mode == "dashboard" {
         ui::run_dashboard_ui(tab, smoke_secs);
     } else {
         ui::run_flyout_ui(smoke_secs);

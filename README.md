@@ -30,7 +30,7 @@ Inspired by the Windows 11 Weather taskbar pill and Task Manager Performance vie
 <p align="center">
   <img src="docs/screenshots/flyout.png" alt="WinPerfWidget on-demand dark Fluent flyout showing CPU, Memory, GPU, Storage, Network, and Top Processes" width="420" />
   <br />
-  <sub><em>On-demand Fluent flyout — click the taskbar pill to glance at live sparklines, switch time windows (1m–1h), pin, or jump straight into any subsystem view.</em></sub>
+  <sub><em>On-demand Fluent flyout — open it from the tray icon to glance at live sparklines, switch time windows (1m–1h), pin, or jump straight into any subsystem view.</em></sub>
 </p>
 
 <table>
@@ -103,6 +103,7 @@ If you prefer to compile locally, see [Building From Source](#building-from-sour
 - To add it, open the board (`Win + W`), choose **Add widgets**, and pin **Performance**. If it is not listed right after installing, sign out of Windows and back in once: the Windows service behind the board can miss a new app. Windows only accepts widgets from installed packages, so it comes with the Microsoft Store version.
 
 ### Taskbar Pill & On-Demand Flyout
+- **Looks and acts like the Weather button:** no box of its own, a highlight under the mouse pointer, and a click opens the Widgets board (Microsoft Store version; elsewhere the flyout). The app calls the pill "readings on the taskbar" and the flyout "quick view". Windows has no way for an app to put a widget into the place of Weather itself, so the pill is a window of its own that belongs to the taskbar.
 - **32-bit premultiplied BGRA DIB** taskbar pill (`UpdateLayeredWindow`) with adjustable opacity, analytical SDF anti-aliasing, branchless **128-bit SSE2 SIMD** text compositing, and zero Direct2D/DirectWrite/WARP dependencies — anchored Left (next to the Weather button), Center-Left, Right, or draggable Floating, with multi-monitor support, hover-to-open, fullscreen auto-hide, and threshold alert highlighting.
 - Keeps clear of Start, the Weather button and the tray, and shows fewer readings where room is short.
 - Customizable metric slots (`Sparkline`, `Bars`, `Ring`, `Value`) including CPU %, CPU W, RAM, GPU %, GPU Temp, Disk, and Network.

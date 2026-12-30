@@ -10,7 +10,7 @@ use crate::format::format_temp;
 use crate::history::{HistoryStore, SPIKE_COOLDOWN_MS};
 use crate::ipc::{send_reply, spawn_pipe_server, ClientMsg, IpcBroadcaster, ServerMsg};
 use crate::model::{now_unix_ms, HardwareInventory, HistoryRange, MonitorInfo, TelemetrySample};
-use crate::telemetry::system_state::set_launch_at_startup;
+use crate::telemetry::system_state::{is_msix_packaged, set_launch_at_startup};
 use crate::telemetry::TelemetryCollector;
 use dwm::enumerate_monitors;
 use pill::PillWindow;
@@ -30,7 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
-    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, PostMessageW,
+    DestroyMenu, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
     SetTimer, KillTimer,
     TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
@@ -77,6 +78,8 @@ struct DaemonState {
     drag_start_cursor: (i32, i32),
     drag_start_pill: (i32, i32),
     did_drag: bool,
+    /// Whether the Widgets board was open when the mouse button went down on the pill.
+    board_was_open: bool,
     quit_requested: bool,
 }
 
@@ -144,6 +147,13 @@ fn spawn_ui_child(mode: &str, tab: Option<&str>) -> Option<Child> {
         cmd.arg("--tab").arg(t);
     }
     cmd.spawn().ok()
+}
+
+/// Whether the Widgets board is open. It closes as soon as another window becomes the active one.
+fn widgets_board_is_open() -> bool {
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) }.max(0) as usize;
+    class[..len] == *unsafe { w!("WindowsDashboard").as_wide() }
 }
 
 /// Text for the tray tooltip: the latest reading, or a placeholder until there is one.
@@ -231,6 +241,33 @@ impl DaemonState {
         }
     }
 
+    /// Runs the left click on the pill.
+    fn click(&mut self) {
+        match self.config.pill.click_action {
+            // The board takes widgets from installed packages only.
+            PillClickAction::OpenWidgets if is_msix_packaged() => self.toggle_widgets_board(),
+            PillClickAction::OpenWidgets | PillClickAction::ToggleFlyout => self.toggle_flyout(true),
+            PillClickAction::OpenDashboard => self.open_dashboard(None),
+        }
+    }
+
+    /// Opens the Widgets board, or closes it again like a second click on the Weather button.
+    fn toggle_widgets_board(&mut self) {
+        if self.board_was_open {
+            let _ = unsafe { SetForegroundWindow(self.pill.hwnd) };
+        } else if let Some(child) = spawn_ui_child("widgets-board", None) {
+            // In a process of its own, because opening a link loads several megabytes of libraries.
+            let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+        }
+    }
+
+    /// Keeps the pill visible on the taskbar.
+    fn hold_pill_on_taskbar(&self) {
+        let fullscreen = self.latest.as_ref().is_some_and(|s| s.system.is_fullscreen);
+        self.pill.tie_to_taskbar(&self.config, &self.monitors, fullscreen);
+        self.pill.keep_on_top();
+    }
+
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         self.paused_shared.store(paused, Ordering::Relaxed);
@@ -284,7 +321,7 @@ unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u3
         return 0;
     };
     let checked = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
-    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FLYOUT as usize, w!("Open Flyout"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FLYOUT as usize, w!("Open Quick View"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, w!("Open Full Dashboard"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_CUSTOMIZE as usize, w!("Customize..."));
     let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT as usize, w!("About & Privacy..."));
@@ -293,7 +330,7 @@ unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u3
     let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_DARK as usize, w!("Theme: Windows 11 Dark"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_CYBER as usize, w!("Theme: Cyber Telemetry"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, checked(pill_enabled), CMD_TOGGLE_PILL as usize, w!("Show Taskbar Pill"));
+    let _ = AppendMenuW(menu, checked(pill_enabled), CMD_TOGGLE_PILL as usize, w!("Show on Taskbar"));
     let _ = AppendMenuW(menu, checked(paused), CMD_PAUSE as usize, w!("Pause Telemetry"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit"));
@@ -360,6 +397,7 @@ unsafe extern "system" fn pill_wndproc(
         }
         WM_LBUTTONDOWN => {
             with_state(|st| {
+                st.board_was_open = widgets_board_is_open();
                 if st.config.pill.anchor == PillAnchor::Floating {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
@@ -384,10 +422,7 @@ unsafe extern "system" fn pill_wndproc(
                         return;
                     }
                 }
-                match st.config.pill.click_action {
-                    PillClickAction::ToggleFlyout => st.toggle_flyout(true),
-                    PillClickAction::OpenDashboard => st.open_dashboard(None),
-                }
+                st.click();
             });
             LRESULT(0)
         }
@@ -416,7 +451,7 @@ unsafe extern "system" fn pill_wndproc(
                     let fs_hide = st.config.pill.auto_hide_fullscreen
                         && st.latest.as_ref().map(|s| s.system.is_fullscreen).unwrap_or(false);
                     st.pill.set_visible(st.config.pill.enabled && !fs_hide);
-                    st.pill.keep_on_top();
+                    st.hold_pill_on_taskbar();
                 });
             }
             LRESULT(0)
@@ -443,6 +478,7 @@ unsafe extern "system" fn pill_wndproc(
         _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             with_state(|st| {
                 st.restore_tray_icon();
+                st.hold_pill_on_taskbar();
             });
             LRESULT(0)
         }
@@ -542,6 +578,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
         }
     }
     pill.render(&config, None, &monitors);
+    pill.tie_to_taskbar(&config, &monitors, false);
     pill.set_visible(config.pill.enabled);
 
     unsafe {
@@ -569,6 +606,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
             drag_start_cursor: (0, 0),
             drag_start_pill: (0, 0),
             did_drag: false,
+            board_was_open: false,
             quit_requested: false,
         });
     });
@@ -686,6 +724,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                             let _ = save_config_to(&data_dir, &st.config);
                             st.pill.set_visible(st.config.pill.enabled);
                             st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
+                            st.hold_pill_on_taskbar();
                             st.broadcaster
                                 .broadcast(&ServerMsg::ConfigUpdated(Box::new(st.config.clone())));
                         }
