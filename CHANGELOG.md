@@ -2,6 +2,10 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [Unreleased]
+### Changed
+- **Turning off Widgets in Windows also hides the taskbar readings.** With the Widgets switch under Settings → Personalization → Taskbar they go and come back at the same moment as Weather. Before, they stayed and moved into its place. To have them without Widgets, choose **Show on Taskbar** in the menu of the tray icon, or clear the new option under Customize → Taskbar. Floating readings always stay.
+
 ## [1.3.0] — 2026-12-30
 ### Changed
 - **A click on the taskbar readings opens the Widgets board**, the panel that the Weather button opens. A second click closes it. Before, it opened a window of the app. That window, now called quick view, stays in the right-click menu and on the tray icon, and Customize → Taskbar sets what a click opens.

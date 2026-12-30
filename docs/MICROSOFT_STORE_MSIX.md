@@ -89,7 +89,7 @@ Why runFullTrust is required:
 
 How reviewers can test the app:
 1. Launch the app, which the Start menu lists as "Performance" — live readings appear on the taskbar and the full Performance & History Studio opens on first launch.
-2. Click the readings on the taskbar to open the Windows Widgets board, click the tray icon to toggle the compact quick view, or browse Overview, CPU, Memory, Disk, Network, GPU, Sensors & Firmware, History & Compare, Processes, and Customize tabs.
+2. Click the readings on the taskbar to open the Windows Widgets board (they are hidden while Widgets is turned off in the Windows taskbar settings; "Show on Taskbar" in the tray menu shows them anyway), click the tray icon to toggle the compact quick view, or browse Overview, CPU, Memory, Disk, Network, GPU, Sensors & Firmware, History & Compare, Processes, and Customize tabs.
 3. Deep links such as winperfwidget://tab/sensors open directly to the requested tab.
 4. On Windows 11, open the Widgets board (Win+W), choose "Add widgets" and pin "Performance". If it is not listed, sign out and in once, because the Widgets service of Windows can miss a new app. It shows live CPU, memory, GPU, network and disk readings in three sizes (the large one also lists the busiest processes), and a click on a chart opens it in the Performance & History Studio.
 5. Right-click the readings on the taskbar or the system tray icon and choose "Quit" to exit cleanly.

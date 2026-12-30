@@ -221,6 +221,19 @@ fn draw_pill_tab(app: &mut DashboardApp, ui: &mut egui::Ui, palette: &ResolvedPa
         ui.label(RichText::new("Readings on the Taskbar").size(14.0).strong());
         ui.add_space(6.0);
         changed |= ui.checkbox(&mut app.config.pill.enabled, "Show readings on the taskbar").changed();
+        if app.config.pill.anchor != PillAnchor::Floating {
+            changed |= ui
+                .checkbox(&mut app.config.pill.follow_widgets_button, "Hide them while Widgets is turned off in Windows, like Weather")
+                .changed();
+        }
+        let widgets_button = app.latest.as_ref().is_none_or(|s| s.system.widgets_button);
+        if app.config.pill.is_off_with_widgets(widgets_button) {
+            ui.label(
+                RichText::new("The readings are hidden now, because Widgets is turned off in Windows (Settings → Personalization → Taskbar).")
+                    .size(11.0)
+                    .color(palette.text_secondary),
+            );
+        }
         changed |= ui.checkbox(&mut app.config.pill.auto_hide_fullscreen, "Auto-hide in fullscreen apps / games").changed();
         if crate::telemetry::system_state::is_msix_packaged() {
             ui.horizontal(|ui| {

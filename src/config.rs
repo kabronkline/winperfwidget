@@ -150,7 +150,32 @@ pub struct PillConfig {
     pub hover_delay_ms: u32,
     pub click_action: PillClickAction,
     pub auto_hide_fullscreen: bool,
+    /// Takes the pill off the taskbar while Widgets is turned off in the taskbar settings of Windows.
+    pub follow_widgets_button: bool,
     pub metrics: Vec<PillMetricConfig>,
+}
+
+impl PillConfig {
+    /// Whether the pill belongs on the screen. `widgets_button` tells whether the taskbar has the
+    /// Widgets button, which has the weather on it.
+    pub fn is_on(&self, widgets_button: bool) -> bool {
+        self.enabled && !self.is_off_with_widgets(widgets_button)
+    }
+
+    /// Whether only the missing Widgets button keeps the pill away. A floating one is not part of
+    /// the taskbar.
+    pub fn is_off_with_widgets(&self, widgets_button: bool) -> bool {
+        self.enabled && self.follow_widgets_button && self.anchor != PillAnchor::Floating && !widgets_button
+    }
+
+    /// Turns the pill off if it is on, or else on.
+    pub fn toggle(&mut self, widgets_button: bool) {
+        self.enabled = !self.is_on(widgets_button);
+        // Who asks for the pill while Widgets is turned off wants to have it without Widgets.
+        if self.is_off_with_widgets(widgets_button) {
+            self.follow_widgets_button = false;
+        }
+    }
 }
 
 impl Default for PillConfig {
@@ -173,6 +198,7 @@ impl Default for PillConfig {
             hover_delay_ms: 300,
             click_action: PillClickAction::OpenWidgets,
             auto_hide_fullscreen: true,
+            follow_widgets_button: true,
             metrics: vec![
                 PillMetricConfig {
                     kind: PillMetricKind::Cpu,
@@ -1175,6 +1201,29 @@ mod tests {
         let mut chosen = AppConfig::default();
         chosen.pill.click_action = PillClickAction::ToggleFlyout;
         assert_eq!(click(&chosen.export_json().unwrap()), PillClickAction::ToggleFlyout);
+    }
+
+    #[test]
+    fn test_pill_follows_the_widgets_button() {
+        // Saved by a version that did not have the setting yet.
+        let mut pill = AppConfig::import_json(r#"{"version": 2, "pill": {"width": 316}}"#).unwrap().pill;
+        assert!(pill.is_on(true) && !pill.is_on(false));
+        assert!(!pill.is_off_with_widgets(true) && pill.is_off_with_widgets(false));
+
+        let floating = PillConfig { anchor: PillAnchor::Floating, ..pill.clone() };
+        assert!(floating.is_on(false), "a floating pill is not part of the taskbar");
+
+        // Turned off and on again while there is a Widgets button, the pill keeps following it.
+        pill.toggle(true);
+        assert!(!pill.is_on(true) && !pill.is_off_with_widgets(false));
+        pill.toggle(true);
+        assert!(pill.is_on(true) && !pill.is_on(false));
+
+        // Asked for without one, it stays.
+        pill.toggle(false);
+        assert!(pill.is_on(true) && pill.is_on(false));
+        pill.toggle(false);
+        assert!(!pill.is_on(true) && !pill.is_on(false));
     }
 
     #[test]

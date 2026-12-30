@@ -9,8 +9,10 @@ use crate::config::{
 use crate::format::format_temp;
 use crate::history::{HistoryStore, SPIKE_COOLDOWN_MS};
 use crate::ipc::{send_reply, spawn_pipe_server, ClientMsg, IpcBroadcaster, ServerMsg};
-use crate::model::{now_unix_ms, HardwareInventory, HistoryRange, MonitorInfo, TelemetrySample};
-use crate::telemetry::system_state::{is_msix_packaged, set_launch_at_startup};
+use crate::model::{
+    now_unix_ms, HardwareInventory, HistoryRange, MonitorInfo, SystemStateSample, TelemetrySample,
+};
+use crate::telemetry::system_state::{is_msix_packaged, query_theme_state, set_launch_at_startup};
 use crate::telemetry::TelemetryCollector;
 use dwm::enumerate_monitors;
 use pill::PillWindow;
@@ -85,6 +87,13 @@ struct DaemonState {
     /// Whether the Widgets board was open when the mouse button went down on the pill.
     board_was_open: bool,
     quit_requested: bool,
+}
+
+/// What the collector thread sends to the UI thread.
+enum Reading {
+    Sample(Box<TelemetrySample>),
+    /// A theme or taskbar setting of Windows has changed.
+    System(SystemStateSample),
 }
 
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -295,6 +304,26 @@ impl DaemonState {
         }
     }
 
+    /// Whether the taskbar has the Widgets button. Without a sample, which is only so at launch, the
+    /// settings are read here.
+    fn widgets_button(&self) -> bool {
+        self.latest.as_ref().map_or_else(|| query_theme_state().widgets_button, |s| s.system.widgets_button)
+    }
+
+    fn pill_is_wanted(&self) -> bool {
+        let fullscreen = self.latest.as_ref().is_some_and(|s| s.system.is_fullscreen);
+        self.config.pill.is_on(self.widgets_button()) && !(self.config.pill.auto_hide_fullscreen && fullscreen)
+    }
+
+    /// Draws the pill and shows it, or hides it.
+    fn refresh_pill(&mut self) {
+        let show = self.pill_is_wanted();
+        if show {
+            self.pill.render(&self.config, self.latest.as_ref(), &self.monitors);
+        }
+        self.pill.set_visible(show);
+    }
+
     /// Keeps the pill visible on the taskbar.
     fn hold_pill_on_taskbar(&self) {
         let fullscreen = self.latest.as_ref().is_some_and(|s| s.system.is_fullscreen);
@@ -315,9 +344,9 @@ impl DaemonState {
             CMD_CUSTOMIZE => self.open_dashboard(Some("customize")),
             CMD_ABOUT => self.open_dashboard(Some("about")),
             CMD_TOGGLE_PILL => {
-                self.config.pill.enabled = !self.config.pill.enabled;
+                self.config.pill.toggle(self.widgets_button());
                 let _ = save_config_to(&app_data_dir(), &self.config);
-                self.pill.set_visible(self.config.pill.enabled);
+                self.refresh_pill();
                 self.broadcaster.broadcast(&ServerMsg::ConfigUpdated(Box::new(self.config.clone())));
             }
             CMD_PAUSE => self.set_paused(!self.paused),
@@ -344,13 +373,13 @@ impl DaemonState {
 /// so `STATE` must not be borrowed while the menu is open.
 fn show_context_menu(hwnd: HWND) {
     let mut flags = None;
-    with_state(|st| flags = Some((st.config.pill.enabled, st.paused)));
-    let Some((pill_enabled, paused)) = flags else { return };
-    let cmd = unsafe { track_context_menu(hwnd, pill_enabled, paused) };
+    with_state(|st| flags = Some((st.config.pill.is_on(st.widgets_button()), st.paused)));
+    let Some((pill_is_on, paused)) = flags else { return };
+    let cmd = unsafe { track_context_menu(hwnd, pill_is_on, paused) };
     with_state(|st| st.run_menu_command(cmd));
 }
 
-unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u32 {
+unsafe fn track_context_menu(hwnd: HWND, pill_is_on: bool, paused: bool) -> u32 {
     let Ok(menu) = CreatePopupMenu() else {
         return 0;
     };
@@ -364,7 +393,7 @@ unsafe fn track_context_menu(hwnd: HWND, pill_enabled: bool, paused: bool) -> u3
     let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_DARK as usize, w!("Theme: Windows 11 Dark"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_PRESET_CYBER as usize, w!("Theme: Cyber Telemetry"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, checked(pill_enabled), CMD_TOGGLE_PILL as usize, w!("Show on Taskbar"));
+    let _ = AppendMenuW(menu, checked(pill_is_on), CMD_TOGGLE_PILL as usize, w!("Show on Taskbar"));
     let _ = AppendMenuW(menu, checked(paused), CMD_PAUSE as usize, w!("Pause Telemetry"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit"));
@@ -482,9 +511,7 @@ unsafe extern "system" fn pill_wndproc(
                 with_state(|st| {
                     st.reap_children();
                     st.monitors = enumerate_monitors();
-                    let fs_hide = st.config.pill.auto_hide_fullscreen
-                        && st.latest.as_ref().map(|s| s.system.is_fullscreen).unwrap_or(false);
-                    st.pill.set_visible(st.config.pill.enabled && !fs_hide);
+                    st.pill.set_visible(st.pill_is_wanted());
                     st.hold_pill_on_taskbar();
                 });
             }
@@ -557,7 +584,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     let tray = TrayIcon::new(pill.hwnd, &tray_tooltip(None, config.telemetry.temp_unit));
 
     // Start telemetry collector on background thread so Win32 UI stays 100% instant
-    let (sample_tx, sample_rx): (_, Receiver<TelemetrySample>) = mpsc::channel();
+    let (reading_tx, reading_rx): (_, Receiver<Reading>) = mpsc::channel();
     let (inv_tx, inv_rx) = mpsc::channel::<HardwareInventory>();
     let interval_shared = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
         config.telemetry.poll_interval_ms.max(250),
@@ -589,14 +616,20 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                 if !paused_thr.load(std::sync::atomic::Ordering::Relaxed) {
                     let live = clients_thr.client_count() > 0;
                     let s = collector.sample(live, |s| spike_due(&mut spike_ts, &alerts_thr.lock().unwrap(), s));
-                    if sample_tx.send(s).is_err() {
+                    if reading_tx.send(Reading::Sample(Box::new(s))).is_err() {
                         break;
                     }
                     wake_ui();
                 }
                 let target_ms = interval_thr.load(std::sync::atomic::Ordering::Relaxed).max(250);
-                let elapsed = start.elapsed();
                 let target = Duration::from_millis(target_ms as u64);
+                // The taskbar shows a changed setting at once, and so does the pill. Only one change
+                // is passed on early per reading, however often a program writes to those settings.
+                if let Some(system) = collector.wait_for_setting(target.saturating_sub(start.elapsed())) {
+                    let _ = reading_tx.send(Reading::System(system));
+                    wake_ui();
+                }
+                let elapsed = start.elapsed();
                 if elapsed < target {
                     thread::sleep(target - elapsed);
                 }
@@ -613,7 +646,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
     }
     pill.render(&config, None, &monitors);
     pill.tie_to_taskbar(&config, &monitors, false);
-    pill.set_visible(config.pill.enabled);
+    pill.set_visible(config.pill.is_on(query_theme_state().widgets_button));
 
     unsafe {
         // Up to 1 s of slack lets Windows fold this into a wakeup that happens anyway.
@@ -666,20 +699,25 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
         }
 
         // Drain incoming telemetry samples
-        while let Ok(sample) = sample_rx.try_recv() {
+        while let Ok(reading) = reading_rx.try_recv() {
             STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.history.push(&sample, &st.config.alerts);
-                    st.pill.push_sample(&sample);
-                    let fs_hide = st.config.pill.auto_hide_fullscreen && sample.system.is_fullscreen;
-                    st.pill.set_visible(st.config.pill.enabled && !fs_hide);
-                    if st.pill.visible {
-                        st.pill.render(&st.config, Some(&sample), &st.monitors);
+                    match reading {
+                        Reading::Sample(sample) => {
+                            st.history.push(&sample, &st.config.alerts);
+                            st.pill.push_sample(&sample);
+                            if st.broadcaster.client_count() > 0 {
+                                st.broadcaster.broadcast(&ServerMsg::Sample(sample.clone()));
+                            }
+                            st.latest = Some(*sample);
+                        }
+                        Reading::System(system) => {
+                            if let Some(latest) = &mut st.latest {
+                                latest.system = system;
+                            }
+                        }
                     }
-                    if st.broadcaster.client_count() > 0 {
-                        st.broadcaster.broadcast(&ServerMsg::Sample(Box::new(sample.clone())));
-                    }
-                    st.latest = Some(sample);
+                    st.refresh_pill();
                 }
             });
         }
@@ -756,8 +794,7 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
                             );
                             *alerts_shared.lock().unwrap() = st.config.alerts.clone();
                             let _ = save_config_to(&data_dir, &st.config);
-                            st.pill.set_visible(st.config.pill.enabled);
-                            st.pill.render(&st.config, st.latest.as_ref(), &st.monitors);
+                            st.refresh_pill();
                             st.hold_pill_on_taskbar();
                             st.broadcaster
                                 .broadcast(&ServerMsg::ConfigUpdated(Box::new(st.config.clone())));

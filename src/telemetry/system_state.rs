@@ -1,6 +1,7 @@
 use crate::model::{BatteryStatus, SystemStateSample};
 use crate::telemetry::inventory::{reg_read_binary, reg_read_dword, reg_read_string};
 use std::cell::RefCell;
+use std::time::Duration;
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -10,7 +11,9 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_SET_VALUE, REG_NOTIFY_CHANGE_LAST_SET,
     REG_SZ,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, ShellExecuteW, SHQueryUserNotificationState, ASSOCF_IS_PROTOCOL,
     ASSOCSTR_PROGID, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -181,7 +184,8 @@ impl KeyWatch {
     fn open(path: &str) -> Option<Self> {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
-            let changed = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+            // Reset by hand only, so that waiting for a change does not use it up.
+            let changed = CreateEventW(None, true, false, PCWSTR::null()).ok()?;
             let mut watch = Self { key: HKEY::default(), changed, armed: false };
             RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), 0, KEY_NOTIFY, &mut watch.key)
                 .is_ok()
@@ -196,6 +200,7 @@ impl KeyWatch {
             return false;
         }
         self.armed = unsafe {
+            let _ = ResetEvent(self.changed);
             RegNotifyChangeKeyValue(self.key, false, REG_NOTIFY_CHANGE_LAST_SET, self.changed, true)
         }
         .is_ok();
@@ -254,6 +259,14 @@ impl SystemStateReader {
             battery: query_battery_status(),
             ..self.theme.clone()
         }
+    }
+
+    /// Waits until a watched setting changes, for `timeout` at most, and returns the new state then.
+    /// Returns early without one if there is nothing to wait for.
+    pub fn wait_for_change(&mut self, timeout: Duration) -> Option<SystemStateSample> {
+        let events: Vec<HANDLE> = self.watches.iter().filter(|w| w.armed).map(|w| w.changed).collect();
+        let fired = unsafe { WaitForMultipleObjects(&events, false, timeout.as_millis() as u32) };
+        ((fired.0 as usize) < events.len()).then(|| self.sample())
     }
 }
 
@@ -381,6 +394,7 @@ pub fn set_launch_at_startup(enable: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use windows::Win32::System::Registry::{RegCreateKeyW, RegDeleteKeyW, REG_DWORD};
 
     #[test]
@@ -414,7 +428,26 @@ mod tests {
             assert!(!reader.theme_changed(), "change {round} was reported twice");
         }
 
+        // Waiting ends with a change, also with one from before, and otherwise when the time is up.
+        let (short, long) = (Duration::from_millis(30), Duration::from_secs(20));
+        assert!(reader.wait_for_change(short).is_none());
+        set_value(keys[1], w!("Value"), 10);
+        let start = Instant::now();
+        assert!(reader.wait_for_change(long).is_some());
+        assert!(reader.wait_for_change(short).is_none(), "the change was reported twice");
+        std::thread::scope(|scope| {
+            let key = keys[0].0 as usize;
+            scope.spawn(move || {
+                std::thread::sleep(short);
+                set_value(HKEY(key as *mut _), w!("Value"), 11);
+            });
+            assert!(reader.wait_for_change(long).is_some());
+        });
+        assert!(start.elapsed() < long / 2);
+
         let mut unwatched = SystemStateReader::watching(&[&paths[0], r"Software\WinPerfWidgetTest-none"]);
+        assert!(unwatched.wait_for_change(long).is_none());
+        assert!(start.elapsed() < long / 2, "there is nothing to wait for");
         assert!(unwatched.watches.is_empty());
         assert!(unwatched.theme_changed() && unwatched.theme_changed(), "must fall back to reading");
 

@@ -9,7 +9,7 @@ pub mod system_state;
 
 use crate::model::{
     now_unix_ms, CpuSample, DiskSample, GpuSample, HardwareInventory, MemorySample, SensorCategory,
-    TelemetrySample,
+    SystemStateSample, TelemetrySample,
 };
 use d3dkmt::D3dkmtCollector;
 use ext_sensors::ExternalSensorReader;
@@ -17,6 +17,7 @@ use network::NetworkTracker;
 use nvml::NvmlReader;
 use pdh::PdhCollector;
 use processes::ProcessTracker;
+use std::time::Duration;
 use system_state::SystemStateReader;
 use windows::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -79,6 +80,11 @@ impl TelemetryCollector {
 
     pub fn inventory(&self) -> &HardwareInventory {
         &self.inventory
+    }
+
+    /// Waits for a change of the theme or taskbar settings; see [`SystemStateReader::wait_for_change`].
+    pub fn wait_for_setting(&mut self, timeout: Duration) -> Option<SystemStateSample> {
+        self.system.wait_for_change(timeout)
     }
 
     /// `live` is true while a window is attached: every value is then refreshed at full rate.
