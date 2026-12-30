@@ -30,10 +30,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
-    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow,
     SetTimer, KillTimer,
-    TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW,
+    TrackPopupMenu, TranslateMessage, DefWindowProcW, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP, WM_TIMER, WM_LBUTTONDOWN, WNDCLASSEXW,
@@ -468,6 +468,8 @@ pub fn run_daemon(initial_dashboard_tab: Option<String>) {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(pill_wndproc),
             hInstance: hinst,
+            // Without a cursor here, the busy cursor of the start of the program would stay.
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
             ..Default::default()
         };

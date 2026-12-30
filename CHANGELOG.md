@@ -2,6 +2,10 @@
 
 All notable changes to **WinPerfWidget** are documented here.
 
+## [Unreleased]
+### Fixed
+- **Busy cursor over the taskbar pill:** the mouse pointer stays an arrow. Before, it turned into the spinning circle for as long as it was over the pill.
+
 ## [1.2.1] — 2026-12-29
 ### Changed
 - **Dashboard and flyout use a quarter of the memory:** about 17 to 22 MB instead of 68 to 76 MB (Task Manager's "Memory" column, with an NVIDIA RTX 5080). They draw with Direct3D 11 instead of OpenGL, and no longer load NVIDIA's large library NVML, which also held up the window for about 60 ms with every reading.
