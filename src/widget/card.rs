@@ -101,8 +101,8 @@ fn chart(history: &[Point], max: f64, series: &[Series], colors: &Colors) -> Str
     // Drawn with 10 units per second. The picture is twice as large as the medium widget shows it, for
     // sharp lines on displays with a high resolution.
     let mut svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='82' viewBox='0 0 600 190'>\
-         <path d='M0 47H600M0 95H600M0 143H600M120 0V190M240 0V190M360 0V190M480 0V190' \
+        "<svg xmlns='http://www.w3.org/2000/svg' width='260' height='98' viewBox='0 0 600 226'>\
+         <path d='M0 57H600M0 113H600M0 170H600M120 0V226M240 0V226M360 0V226M480 0V226' \
          stroke='{}' stroke-opacity='.16' stroke-width='3' fill='none'/>",
         series[0].1(colors)
     );
@@ -110,7 +110,7 @@ fn chart(history: &[Point], max: f64, series: &[Series], colors: &Colors) -> Str
     for (i, (value, color)) in series.iter().enumerate() {
         let at = |p: &Point| {
             let x = 600 - (now.saturating_sub(p.ts).min(WINDOW_MS) / 100) as i64;
-            (x, 186 - (value(p) / max * 182.0).clamp(0.0, 182.0).round() as i64)
+            (x, 222 - (value(p) / max * 218.0).clamp(0.0, 218.0).round() as i64)
         };
         let (mut line, mut area) = (String::new(), String::new());
         for part in history.chunk_by(|a, b| b.ts.saturating_sub(a.ts) < GAP_MS).filter(|part| part.len() > 1) {
@@ -122,7 +122,7 @@ fn chart(history: &[Point], max: f64, series: &[Series], colors: &Colors) -> Str
                 let _ = write!(line, "{} {} ", x - last.0, y - last.1);
                 last = (x, y);
             }
-            let _ = write!(area, "{}V190H{}Z", &line[from..], start.0);
+            let _ = write!(area, "{}V226H{}Z", &line[from..], start.0);
         }
         let color = color(colors);
         if i == 0 {
@@ -489,14 +489,14 @@ mod tests {
         };
         // Zero is at the bottom, and a value above the maximum stays inside.
         let full = draw(&[at(50_000, 0.0), at(55_000, 50.0), at(60_000, 250.0)]);
-        assert!(full.contains("<path d='M500 186l50 -91 50 -91 ' stroke='#123456'"), "{full}");
-        assert!(full.contains("<path d='M500 186l50 -91 50 -91 V190H500Z' fill='#123456'"), "{full}");
+        assert!(full.contains("<path d='M500 222l50 -109 50 -109 ' stroke='#123456'"), "{full}");
+        assert!(full.contains("<path d='M500 222l50 -109 50 -109 V226H500Z' fill='#123456'"), "{full}");
         // The newest value is always at the right edge.
-        assert!(draw(&[at(50_000, 0.0), at(60_000, 0.0)]).contains("M500 186l100 0 "));
+        assert!(draw(&[at(50_000, 0.0), at(60_000, 0.0)]).contains("M500 222l100 0 "));
         // Without readings for a while there is a gap, also in the area below the line.
         let gap = draw(&[at(0, 0.0), at(5_000, 0.0), at(50_000, 0.0), at(60_000, 0.0)]);
-        assert!(gap.contains("<path d='M0 186l50 0 M500 186l100 0 ' stroke='#123456'"), "{gap}");
-        assert!(gap.contains("<path d='M0 186l50 0 V190H0ZM500 186l100 0 V190H500Z' fill='#123456'"), "{gap}");
+        assert!(gap.contains("<path d='M0 222l50 0 M500 222l100 0 ' stroke='#123456'"), "{gap}");
+        assert!(gap.contains("<path d='M0 222l50 0 V226H0ZM500 222l100 0 V226H500Z' fill='#123456'"), "{gap}");
         // The background is the same color, but mostly transparent.
         assert_eq!(plate("#123456"), "#20123456");
         // A single value makes no line.

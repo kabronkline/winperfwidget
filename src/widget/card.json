@@ -255,7 +255,7 @@
         {
           "type": "ColumnSet",
           "$when": "${$host.widgetSize == \"medium\"}",
-          "spacing": "small",
+          "spacing": "default",
           "columns": [
             {
               "type": "Column",
